@@ -16,16 +16,12 @@ futures = "0.3.31"
 futures-stopwatch = "0.3.0"
 futures-retry = "0.6.0"
 tokio = {version = "1.49", features = ["time", "fs", "macros", "io-util", "sync", "rt-multi-thread", "test-util"]}
-tokio-util = {version = "0.7.18", features = ["codec"]}
-bytes = "1.2.1"
 serde = {optional = true, version = "1.0.130", features = ["derive"]}
 snafu = {version = "0.6.1", features = ["futures"]}
 walkdir = "2.2.9"
 
 aws-sdk-s3 = "1.159.0"
 aws-config = "1.13.2"
-aws-smithy-http = "0.62.6"
-aws-smithy-async = "1.2.7"
 aws-smithy-types-convert = {version = "0.60.11", features = ["convert-streams"]}
 
 [target.'cfg(windows)'.dependencies]
@@ -33,9 +29,9 @@ aws-smithy-types-convert = {version = "0.60.11", features = ["convert-streams"]}
 path-slash = "0.2.1"
 
 [dev-dependencies]
-tempdir = "0.3.7"
+tempfile = "3"
 multi-default-trait-impl = "0.1.2"
-rand = "0.8.5"
+rand = "0.9"
 clap = "4.5"
 
 [features]

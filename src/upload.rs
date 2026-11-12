@@ -188,10 +188,12 @@ pub fn files_recursive(
 #[cfg(test)]
 mod test {
     use super::*;
-    use tempdir::TempDir;
     #[test]
     fn test_files_recursive() {
-        let tmp_dir = TempDir::new("s3-testing").unwrap();
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("s3-testing")
+            .tempdir()
+            .unwrap();
         let dir = tmp_dir.path();
         for i in 0..10 {
             std::fs::write(dir.join(format!("img_{}.tif", i)), "file contents").unwrap();

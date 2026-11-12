@@ -2,7 +2,6 @@ use crate::*;
 use rand::Rng;
 use std::path::Path;
 use std::sync::Arc;
-use tempdir::TempDir;
 use timeout::TimeoutState;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
@@ -22,8 +21,8 @@ impl Timeout for TimeoutState {
 */
 
 pub(crate) fn rand_string(n: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&rand::distributions::Alphanumeric)
+    rand::rng()
+        .sample_iter(&rand::distr::Alphanumeric)
         .take(n)
         .map(|x| x as char)
         .collect::<String>()
@@ -52,7 +51,10 @@ fn everything_is_sync_and_static() {
 #[tokio::test]
 async fn test_s3_upload_files() {
     const N_FILES: usize = 100;
-    let tmp_dir = TempDir::new("s3-testing").unwrap();
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("s3-testing")
+        .tempdir()
+        .unwrap();
 
     let s3 = testing_sdk_client().await;
     let algo = S3Algo::new(s3.clone());
@@ -141,7 +143,7 @@ async fn test_move_files() {
     const N_FILES: usize = 100;
     let s3 = testing_sdk_client().await;
     let algo = S3Algo::new(s3.clone());
-    let tmp_dir = TempDir::new("s3-testing").unwrap();
+    let tmp_dir = tempfile::Builder::new().prefix("s3-testing").tempdir().unwrap();
     let prefix = upload_test_files(algo.clone(), tmp_dir.path(), N_FILES)
         .await
         .unwrap();
@@ -206,7 +208,7 @@ async fn test_copy_files() {
     const N_FILES: usize = 100;
     let s3 = testing_s3_client();
     let algo = S3Algo::new(s3.clone());
-    let tmp_dir = TempDir::new("s3-testing").unwrap();
+    let tmp_dir = tempfile::Builder::new().prefix("s3-testing").tempdir().unwrap();
     let prefix = upload_test_files(algo.clone(), tmp_dir.path(), N_FILES)
         .await
         .unwrap();

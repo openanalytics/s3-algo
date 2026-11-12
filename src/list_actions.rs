@@ -722,7 +722,7 @@ mod test {
                 // each wave, so its mean is only ~50% of the max — right on top of the assertion
                 // threshold below, making it flaky. Jittering the delay desynchronizes
                 // completions so the pipeline stays saturated near `PARALLELISM`.
-                let jitter = Duration::from_millis(rand::thread_rng().gen_range(0..=80));
+                let jitter = Duration::from_millis(rand::rng().random_range(0..=80));
                 tokio::time::sleep(DELAY_PER_FILE + jitter).await;
 
                 // Decrement will happen after the download completes
