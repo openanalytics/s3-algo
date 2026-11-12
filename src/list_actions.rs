@@ -85,7 +85,7 @@ where
             prefix: _,
         } = self;
         let download_parallelization = config.download_parallelization;
-        
+
         stream
             .try_filter_map(|response| ok(response.contents))
             .map_ok(|x| stream::iter(x).map(Ok))
@@ -96,7 +96,7 @@ where
                     obj.storage_class(),
                     Some(ObjectStorageClass::Glacier) | Some(ObjectStorageClass::DeepArchive)
                 );
-                
+
                 if is_archived {
                     ok(None)
                 } else {
@@ -116,7 +116,7 @@ where
                     if let Some(ref h) = hook {
                         h().await;
                     }
-                    
+
                     let output = s3
                         .get_object()
                         .bucket(bucket.clone())
@@ -262,15 +262,16 @@ where
 
     /// Filter objects by key name before performing operations.
     /// This is useful to exclude specific files (e.g., "archive.zip") before downloading.
-    pub fn filter_keys<F>(self, predicate: F) -> ListObjects<impl Stream<Item = Result<ListObjectsV2Output, Error>> + Sized + Send>
+    pub fn filter_keys<F>(
+        self,
+        predicate: F,
+    ) -> ListObjects<impl Stream<Item = Result<ListObjectsV2Output, Error>> + Sized + Send>
     where
         F: Fn(&str) -> bool + Clone + Send + 'static,
     {
         let filtered_stream = self.stream.map_ok(move |mut response| {
             if let Some(contents) = response.contents.as_mut() {
-                contents.retain(|obj| {
-                    obj.key().map(|k| predicate(k)).unwrap_or(false)
-                });
+                contents.retain(|obj| obj.key().map(|k| predicate(k)).unwrap_or(false));
             }
             response
         });
@@ -478,6 +479,7 @@ impl S3Algo {
 mod test {
     use super::*;
     use crate::test::rand_string;
+    use rand::Rng;
     use std::sync::atomic::{AtomicUsize, Ordering};
     #[tokio::test]
     async fn test_s3_delete_files_progress() {
@@ -585,11 +587,11 @@ mod test {
         let algo = S3Algo::new(testing_sdk_client().await);
         let dir = rand_string(14);
         let dir2 = dir.clone();
-        
+
         // Test with a reasonable number of files to verify concurrency
         const N_FILES: usize = 50;
         const FILE_DATA: &[u8] = b"test data content for download";
-        
+
         // Upload test files
         let files = (0..N_FILES).map(move |i| ObjectSource::Data {
             data: FILE_DATA.to_vec(),
@@ -607,7 +609,7 @@ mod test {
         // Download all files
         let downloaded_files = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let downloaded_files2 = downloaded_files.clone();
-        
+
         algo.list_prefix("test-bucket".into(), Some(dir.clone()))
             .filter_keys(|key| !key.ends_with("archive.zip"))
             .download_all_stream()
@@ -626,14 +628,15 @@ mod test {
             .unwrap();
 
         let downloaded = downloaded_files.lock().await;
-        
+
         // Verify all files were downloaded
         assert_eq!(downloaded.len(), N_FILES);
-        
+
         // Verify each file's content and size
         for i in 0..N_FILES {
             let key = format!("{}/{}.file", dir, i);
-            let (contents, size) = downloaded.get(&key)
+            let (contents, size) = downloaded
+                .get(&key)
                 .unwrap_or_else(|| panic!("File {} not found in downloaded files", key));
             assert_eq!(contents.as_slice(), FILE_DATA);
             assert_eq!(*size, Some(FILE_DATA.len() as i64));
@@ -650,11 +653,11 @@ mod test {
     async fn test_download_parallelism() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
-        
+
         let algo = S3Algo::new(testing_sdk_client().await);
         let dir = rand_string(14);
         let dir2 = dir.clone();
-        
+
         // Setup: 50 files, parallelism of 20, 100ms simulated delay each
         // Expected: ceil(50/20) = 3 batches
         // With real time: should take roughly 300ms + overhead
@@ -662,7 +665,7 @@ mod test {
         const PARALLELISM: usize = 20;
         const DELAY_PER_FILE: Duration = Duration::from_millis(100);
         const FILE_DATA: &[u8] = b"test data";
-        
+
         // Upload test files (with real time)
         let files = (0..N_FILES).map(move |i| ObjectSource::Data {
             data: FILE_DATA.to_vec(),
@@ -687,40 +690,46 @@ mod test {
         let max_concurrent2 = max_concurrent.clone();
         let total_downloads2 = total_downloads.clone();
         let sum_concurrent2 = sum_concurrent.clone();
-        
+
         let start = tokio::time::Instant::now();
-        
+
         // Download with instrumentation
         let mut config = Config::default();
         config.download_parallelization = PARALLELISM;
         let algo_custom = S3Algo::with_config(testing_sdk_client().await, config);
-        
+
         // Create hook that tracks concurrency and adds delay
         let hook = move || {
             let current = current_concurrent2.clone();
             let max = max_concurrent2.clone();
             let total = total_downloads2.clone();
             let sum = sum_concurrent2.clone();
-            
+
             async move {
                 // Increment current concurrent downloads
                 let concurrent = current.fetch_add(1, Ordering::SeqCst) + 1;
-                
+
                 // Update max concurrent if needed
                 max.fetch_max(concurrent, Ordering::SeqCst);
-                
+
                 // Track for mean calculation
                 total.fetch_add(1, Ordering::SeqCst);
                 sum.fetch_add(concurrent, Ordering::SeqCst);
-                
-                // Simulate network delay
-                tokio::time::sleep(DELAY_PER_FILE).await;
-                
+
+                // Simulate variable network delay. A constant delay makes every batch of
+                // `buffer_unordered` tasks finish in lockstep, draining the pipeline to zero
+                // between synchronized waves. The resulting concurrency sawtooths 1..PARALLELISM
+                // each wave, so its mean is only ~50% of the max — right on top of the assertion
+                // threshold below, making it flaky. Jittering the delay desynchronizes
+                // completions so the pipeline stays saturated near `PARALLELISM`.
+                let jitter = Duration::from_millis(rand::thread_rng().gen_range(0..=80));
+                tokio::time::sleep(DELAY_PER_FILE + jitter).await;
+
                 // Decrement will happen after the download completes
                 current.fetch_sub(1, Ordering::SeqCst);
             }
         };
-        
+
         algo_custom
             .list_prefix("test-bucket".into(), Some(dir.clone()))
             .download_all_stream_internal(Some(hook))
@@ -738,7 +747,7 @@ mod test {
             .unwrap();
 
         let elapsed = start.elapsed();
-        
+
         let max_concurrent_observed = max_concurrent.load(Ordering::SeqCst);
         let total = total_downloads.load(Ordering::SeqCst);
         let sum = sum_concurrent.load(Ordering::SeqCst);
@@ -755,28 +764,43 @@ mod test {
         println!("Max concurrent: {}", max_concurrent_observed);
         println!("Mean concurrent: {:.2}", mean_concurrent);
         println!("Total downloads: {}", total);
-        
+
         // Verify we downloaded all files
         assert_eq!(total, N_FILES, "Should download all {} files", N_FILES);
-        
+
         // Verify parallelism
-        assert_eq!(max_concurrent_observed, PARALLELISM, 
-                   "Max concurrent downloads should equal parallelism setting of {}", PARALLELISM);
-        
+        assert_eq!(
+            max_concurrent_observed, PARALLELISM,
+            "Max concurrent downloads should equal parallelism setting of {}",
+            PARALLELISM
+        );
+
         // Mean concurrency should be reasonably high (at least 50% of max)
         // Lower bound accounts for startup/rampup effects
-        assert!(mean_concurrent >= PARALLELISM as f64 * 0.5, 
-                "Mean concurrent ({:.2}) should be at least 50% of max parallelism ({})", 
-                mean_concurrent, PARALLELISM);
-        
+        println!(
+            "Mean concurrency percentage: {}",
+            mean_concurrent / (PARALLELISM as f64)
+        );
+        assert!(
+            mean_concurrent >= PARALLELISM as f64 * 0.5,
+            "Mean concurrent ({:.2}) should be at least 50% of max parallelism ({})",
+            mean_concurrent,
+            PARALLELISM
+        );
+
         // Time check: with 2-3 batches of DELAY_PER_FILE each, should be roughly that much
         // Allow generous bounds due to S3 operation overhead
         let min_expected = DELAY_PER_FILE * ((N_FILES / PARALLELISM) as u32);
         let max_expected = min_expected * 10; // Allow 10x for S3 overhead + delays
-        
-        assert!(elapsed >= min_expected,
-                "Elapsed time ({:?}) should be at least {} batches * {:?} = {:?}",
-                elapsed, N_FILES / PARALLELISM, DELAY_PER_FILE, min_expected);
+
+        assert!(
+            elapsed >= min_expected,
+            "Elapsed time ({:?}) should be at least {} batches * {:?} = {:?}",
+            elapsed,
+            N_FILES / PARALLELISM,
+            DELAY_PER_FILE,
+            min_expected
+        );
         assert!(elapsed <= max_expected,
                 "Elapsed time ({:?}) should not exceed {:?} (10x theoretical minimum for test environment)",
                 elapsed, max_expected);
