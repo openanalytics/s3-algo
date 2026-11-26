@@ -48,6 +48,18 @@ It is important for performance that the timeout is tight enough.
 The main mechanism to this end is the estimation of the upload bandwidth through a running exponential average of the upload speed (on success) of individual files.
 Additionally, on each successive retry, the timeout increases by some factor (back-off).
 
+### Retries and throttling
+All requests made by the algorithms (upload, copy, move, delete) are retried by `s3-algo` itself;
+the AWS SDK's own retries are disabled for those requests (per request - the `Client` you pass in is
+not modified). Errors are classified:
+* **Permanent** (e.g. `AccessDenied`, `NoSuchKey`): not retried.
+* **Transient** (timeouts, 5xx, IO errors): retried with exponential backoff and jitter (`AlgorithmConfig::retry_backoff`).
+* **Throttling** (`503 SlowDown` etc.): retried with a longer exponential backoff with jitter
+  (`AlgorithmConfig::throttle_backoff`), during which *all* requests of the same `S3Algo` pause.
+
+`delete_all` runs at most `Config::delete_parallelization` DeleteObjects requests at once, and
+retries only the keys for which S3 reported an error.
+
 ## Yet to consider
 * Is the algorithm considerate with respect to other processes that want to use the same network? For example in the case of congestion. It does implement increasing back-off intervals after failed requests, but the real effect on a shared network should be tested.
 

@@ -33,7 +33,8 @@ impl S3Algo {
         R: Fn(&Client) -> PutObjectFluentBuilder + Clone + Unpin + Sync + Send + 'static,
     {
         let copy_parallelization = self.config.copy_parallelization;
-        let n_retries = self.config.algorithm.n_retries;
+        let algorithm = self.config.algorithm.clone();
+        let throttle = self.throttle.clone();
 
         let timeout_state = Arc::new(Mutex::new(TimeoutState::new(
             self.config.algorithm.clone(),
@@ -49,8 +50,9 @@ impl S3Algo {
                         .create_upload_future(s3.clone(), bucket.clone(), default.clone())
                 },
                 |_, size| size,
-                n_retries,
+                algorithm.clone(),
                 timeout_state.clone(),
+                throttle.clone(),
             )
             .boxed()
         });
@@ -135,6 +137,8 @@ impl ObjectSource {
                 .set_key(Some(key.clone()))
                 .set_body(Some(stream))
                 .set_content_length(Some(len as i64))
+                .customize()
+                .config_override(no_sdk_retries())
                 .send()
                 .await
                 .map_err(|e| e.into())

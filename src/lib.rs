@@ -35,26 +35,84 @@ pub use list_actions::*;
 pub use upload::*;
 pub mod timeout;
 pub use config::*;
-pub use err::Error;
+pub use err::{Error, ErrorClass};
 
 #[cfg(test)]
 mod test;
 
+/// Entry point of the algorithms.
+///
+/// Requests issued by the algorithms (upload, copy, delete) are retried by `S3Algo` itself, with
+/// adaptive timeouts. The AWS SDK's own retries are disabled for those requests (per request -
+/// the given `Client` is not modified), so that there is a single retry loop.
+///
+/// Clones share the throttling state: when S3 responds with `SlowDown`, all requests issued by
+/// this `S3Algo` (and its clones) pause.
 #[derive(Clone)]
 pub struct S3Algo {
     s3: Client,
     config: Config,
+    throttle: Arc<Throttle>,
 }
 impl S3Algo {
     pub fn new(s3: Client) -> Self {
-        Self {
-            s3,
-            config: Config::default(),
-        }
+        Self::with_config(s3, Config::default())
     }
     pub fn with_config(s3: Client, config: Config) -> Self {
-        Self { s3, config }
+        Self {
+            s3,
+            config,
+            throttle: Default::default(),
+        }
     }
+}
+
+/// Per-request config override (`.customize().config_override(..)`) that disables the SDK's
+/// retries, as `s3_request` does the retrying.
+pub fn no_sdk_retries() -> aws_sdk_s3::config::Builder {
+    aws_sdk_s3::config::Builder::new().retry_config(RetryConfig::disabled())
+}
+
+/// Shared state that lets all concurrent requests back off together when S3 throttles us.
+/// Without it, only the throttled request would back off, while the others keep hammering S3.
+#[derive(Default, Debug)]
+pub(crate) struct Throttle {
+    paused_until: std::sync::Mutex<Option<tokio::time::Instant>>,
+}
+impl Throttle {
+    fn pause_for(&self, duration: Duration) {
+        let until = tokio::time::Instant::now() + duration;
+        let mut paused_until = self.paused_until.lock().unwrap();
+        if paused_until.is_none_or(|current| current < until) {
+            *paused_until = Some(until);
+        }
+    }
+    async fn wait(&self) {
+        loop {
+            let until = *self.paused_until.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            match until {
+                Some(until) if until > now => {
+                    // Jitter, so that the paused requests don't all resume at the same instant
+                    let jitter = (until - now).mul_f64(0.5 * fastrand::f64());
+                    tokio::time::sleep_until(until + jitter).await;
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+/// Exponential backoff with "equal jitter": a random duration in `[d/2, d]`, where `d` doubles
+/// with every failed attempt (`attempt` is 1 for the first failure).
+fn retry_backoff(cfg: &AlgorithmConfig, class: ErrorClass, attempt: usize) -> Duration {
+    let base = match class {
+        ErrorClass::Throttling => cfg.throttle_backoff,
+        _ => cfg.retry_backoff,
+    };
+    let exp = (attempt.max(1) - 1).min(30) as i32;
+    let d = (base * 2f64.powi(exp)).min(cfg.max_retry_backoff);
+    Duration::from_secs_f64(d * (0.5 + 0.5 * fastrand::f64()))
 }
 
 /// Result of a single S3 request.
@@ -82,6 +140,9 @@ pub struct RequestReport {
 /// `cfg.base_timeout`. It can be set to 0 if the S3 operation is a small one, but if the operation
 /// size depends on for example a byte count or object count, set it to something that depends on
 /// that.
+///
+/// To avoid nested retries, consider disabling the SDK's retries for the request with
+/// `.customize().config_override(no_sdk_retries())`.
 pub async fn s3_single_request<F, G, R>(
     future_factory: F,
     extra_initial_timeout_s: f64,
@@ -92,9 +153,12 @@ where
 {
     // Configure a one-time Timeout that gives the desired initial_timeout_s on first try.
     // We tell `s3_request` that the request is of size `1`
-
+    let cfg = AlgorithmConfig {
+        n_retries: 10,
+        ..Default::default()
+    };
     let timeout = TimeoutState::new(
-        AlgorithmConfig::default(),
+        cfg.clone(),
         SpecificTimings {
             seconds_per_unit: extra_initial_timeout_s,
             minimum_units_for_estimation: 0, // doesn't matter
@@ -107,8 +171,9 @@ where
             async move { Ok((factory(), 1)) }
         },
         |_, size| size,
-        10,
+        cfg,
         Arc::new(Mutex::new(timeout)),
+        Default::default(),
     )
     .await
 }
@@ -131,11 +196,17 @@ where
 ///
 /// The "expected" size returned by `future_factory` on the other hand is needed to calculate the
 /// timeout.
+///
+/// Retries depend on [`Error::class`](err::Error::class): permanent errors are not retried,
+/// transient errors are retried after a short backoff, and throttling errors (`SlowDown`) after a
+/// long backoff, during which all other requests sharing `throttle` are paused too.
+/// The timeout only applies to the request itself, not to the backoff.
 pub(crate) async fn s3_request<F, G, H, T, R, S>(
     future_factory: F,
     get_size: S,
-    n_retries: usize,
+    cfg: AlgorithmConfig,
     timeout: Arc<Mutex<T>>,
+    throttle: Arc<Throttle>,
 ) -> Result<(RequestReport, R), Error>
 where
     F: Fn() -> G + Unpin + Clone + Send + Sync + 'static,
@@ -146,16 +217,22 @@ where
 {
     let mut attempts1 = 0;
     let mut attempts2 = 0;
+    let throttle2 = throttle.clone();
     try_stopwatch(
         // Time the entire file upload (across all retries)
         FutureRetry::new(
             // Future factory - creates a future that reads file while uploading it
             move || {
-                let (future_factory, timeout, get_size) =
-                    (future_factory.clone(), timeout.clone(), get_size.clone());
+                let (future_factory, timeout, get_size, throttle) = (
+                    future_factory.clone(),
+                    timeout.clone(),
+                    get_size.clone(),
+                    throttle.clone(),
+                );
 
                 async move {
                     attempts1 += 1;
+                    throttle.wait().await;
                     let (request, expected_size) = future_factory().await?;
                     let (est, timeout_value) = {
                         let t = timeout.lock().await;
@@ -174,14 +251,17 @@ where
                 }
             },
             // retry function
-            {
-                move |e| {
-                    attempts2 += 1;
-                    if attempts2 > n_retries {
-                        RetryPolicy::ForwardError(e)
-                    } else {
-                        RetryPolicy::WaitRetry(Duration::from_millis(200)) //  TODO adjust the time, maybe depending on retries
+            move |e: Error| {
+                attempts2 += 1;
+                let class = e.class();
+                if class == ErrorClass::Permanent || attempts2 > cfg.n_retries {
+                    RetryPolicy::ForwardError(e)
+                } else {
+                    let backoff = retry_backoff(&cfg, class, attempts2);
+                    if class == ErrorClass::Throttling {
+                        throttle2.pause_for(backoff);
                     }
+                    RetryPolicy::WaitRetry(backoff)
                 }
             },
         ),

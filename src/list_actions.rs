@@ -16,6 +16,7 @@ use tokio::io;
 pub struct ListObjects<S> {
     s3: Client,
     config: Config,
+    throttle: Arc<Throttle>,
     bucket: String,
     /// Common prefix (as requested) of the listed objects. Empty string if all objects were
     /// requestd.
@@ -32,6 +33,7 @@ where
         ListObjects {
             s3: self.s3,
             config: self.config,
+            throttle: self.throttle,
             bucket: self.bucket,
             stream: self.stream.boxed(),
             prefix: self.prefix,
@@ -85,6 +87,7 @@ where
             bucket,
             stream,
             prefix: _,
+            throttle: _,
         } = self;
         let download_parallelization = config.download_parallelization;
 
@@ -166,6 +169,10 @@ where
     /// `delete_progress`: Closure that is given RequestReport of a delete request. The `size`
     /// field refers to the number of fields deleted.
     ///
+    /// Up to `config.delete_parallelization` DeleteObjects requests run concurrently. If S3
+    /// reports errors for individual keys (e.g. `SlowDown` or `InternalError`), only those keys
+    /// are retried. Keys that can't be deleted (e.g. `AccessDenied`) result in an
+    /// `Error::DeleteObjectsPartial`.
     pub fn delete_all<P1, P2, F1, F2>(
         self,
         list_progress: P1,
@@ -181,6 +188,7 @@ where
         let ListObjects {
             s3,
             config,
+            throttle,
             bucket,
             stream,
             prefix: _,
@@ -189,69 +197,64 @@ where
             config.algorithm.clone(),
             config.delete_requests.clone(),
         )));
-        let n_retries = config.algorithm.n_retries;
-        stream.try_for_each_concurrent(None, move |object| {
-            let (s3, bucket, timeout, delete_progress2, list_progress2) = (
-                s3.clone(),
-                bucket.clone(),
-                timeout.clone(),
-                delete_progress.clone(),
-                list_progress.clone(),
-            );
-            let objects = object
-                .contents
-                .unwrap_or_default() // unwrap or empty Vec
-                .iter()
-                .filter_map(|obj| {
-                    obj.key.as_ref().map(|key| {
-                        ObjectIdentifier::builder()
-                            .set_key(Some(key.clone()))
-                            .set_version_id(None)
-                            .build()
-                            .unwrap() // unwrap: shouldn't fail building as the key comes directly
-                                      // from S3
-                    })
-                })
-                .collect::<Vec<_>>();
-            let n_objects = objects.len();
-
-            async move {
-                list_progress2(n_objects).await;
-                let (report, _) = s3_request(
-                    move || {
-                        let (s3, bucket, objects) = (s3.clone(), bucket.clone(), objects.clone());
-                        async move {
-                            let (s3, bucket, objects) =
-                                (s3.clone(), bucket.clone(), objects.clone());
-                            Ok((
-                                async move {
-                                    s3.delete_objects()
-                                        .set_bucket(Some(bucket))
-                                        .set_delete(Some(
-                                            Delete::builder()
-                                                .set_objects(Some(objects))
-                                                .build()
-                                                .unwrap(), // unwrap: shouldn't fail building
-                                                           // because all the input comes directly from S3
-                                        ))
-                                        .send()
-                                        .await
-                                        .map_err(|e| e.into())
-                                },
-                                n_objects,
-                            ))
-                        }
-                    },
-                    |_, size| size,
-                    n_retries,
+        let algorithm = config.algorithm.clone();
+        stream
+            .map_ok(move |object| {
+                let (s3, bucket, timeout, throttle, algorithm) = (
+                    s3.clone(),
+                    bucket.clone(),
                     timeout.clone(),
-                )
-                .await?;
-                timeout.lock().await.update(&report);
-                delete_progress2(report).await;
-                Ok(())
-            }
-        })
+                    throttle.clone(),
+                    algorithm.clone(),
+                );
+                let (delete_progress, list_progress) =
+                    (delete_progress.clone(), list_progress.clone());
+                let objects = object
+                    .contents
+                    .unwrap_or_default() // unwrap or empty Vec
+                    .iter()
+                    .filter_map(|obj| {
+                        obj.key.as_ref().map(|key| {
+                            ObjectIdentifier::builder()
+                                .set_key(Some(key.clone()))
+                                .set_version_id(None)
+                                .build()
+                                .unwrap() // unwrap: shouldn't fail building as the key comes
+                                          // directly from S3
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let n_objects = objects.len();
+                // Objects not yet deleted; shrinks if S3 reports errors for only some keys
+                let remaining = Arc::new(std::sync::Mutex::new(objects));
+
+                async move {
+                    list_progress(n_objects).await;
+                    if n_objects == 0 {
+                        return Ok(());
+                    }
+                    let (report, _) = s3_request(
+                        move || {
+                            let (s3, bucket, remaining) =
+                                (s3.clone(), bucket.clone(), remaining.clone());
+                            let objects = remaining.lock().unwrap().clone();
+                            let n = objects.len();
+                            async move { Ok((delete_objects(s3, bucket, objects, remaining), n)) }
+                        },
+                        move |_, _| n_objects,
+                        algorithm,
+                        timeout.clone(),
+                        throttle,
+                    )
+                    .await?;
+                    timeout.lock().await.update(&report);
+                    delete_progress(report).await;
+                    Ok(())
+                }
+                .boxed()
+            })
+            .try_buffer_unordered(config.delete_parallelization)
+            .try_for_each(|()| ok(()))
     }
 
     /// Flatten into a stream of Objects.
@@ -281,6 +284,7 @@ where
         ListObjects {
             s3: self.s3,
             config: self.config,
+            throttle: self.throttle,
             bucket: self.bucket,
             prefix: self.prefix,
             stream: filtered_stream,
@@ -340,7 +344,8 @@ where
         let src_bucket = self.bucket.clone();
         let dest_bucket = dest_bucket.unwrap_or_else(|| src_bucket.clone());
         let parallelization = self.config.copy_parallelization;
-        let n_retries = self.config.algorithm.n_retries;
+        let algorithm = self.config.algorithm.clone();
+        let throttle = self.throttle.clone();
         let timeout_state = Arc::new(Mutex::new(TimeoutState::new(
             self.config.algorithm.clone(),
             self.config.delete_requests.clone(),
@@ -348,8 +353,13 @@ where
 
         self.copy_all_stream(Some(dest_bucket.clone()), mapping, default_request)
             .map_ok(move |copied| {
-                let (s3, src_bucket, timeout_state) =
-                    (s3.clone(), src_bucket.clone(), timeout_state.clone());
+                let (s3, src_bucket, timeout_state, algorithm, throttle) = (
+                    s3.clone(),
+                    src_bucket.clone(),
+                    timeout_state.clone(),
+                    algorithm.clone(),
+                    throttle.clone(),
+                );
                 let is_same_object = src_bucket == dest_bucket && copied.src_key == copied.dest_key;
                 async move {
                     // Never delete the source if it is also the destination.
@@ -357,7 +367,12 @@ where
                         let key = copied.src_key.clone();
                         let (report, ()) = s3_request(
                             move || {
-                                let request = s3.delete_object().bucket(&src_bucket).key(&key);
+                                let request = s3
+                                    .delete_object()
+                                    .bucket(&src_bucket)
+                                    .key(&key)
+                                    .customize()
+                                    .config_override(no_sdk_retries());
                                 async move {
                                     Ok((
                                         async move {
@@ -368,8 +383,9 @@ where
                                 }
                             },
                             |_, size| size,
-                            n_retries,
+                            algorithm,
                             timeout_state.clone(),
+                            throttle,
                         )
                         .await?;
                         timeout_state.lock().await.update(&report);
@@ -425,15 +441,16 @@ where
         let ListObjects {
             s3,
             config,
+            throttle,
             bucket,
             stream,
             prefix: _,
         } = self;
-        let n_retries = config.algorithm.n_retries;
         let timeout_state = Arc::new(Mutex::new(TimeoutState::new(
             config.algorithm.clone(),
             config.put_requests.clone(),
         )));
+        let algorithm = config.algorithm.clone();
         let timeout_state2 = timeout_state.clone();
         let dest_bucket = dest_bucket.unwrap_or_else(|| bucket.clone());
 
@@ -450,13 +467,16 @@ where
                 let dest_key = mapping(&src_key);
                 let (s3, dest_bucket, default) =
                     (s3.clone(), dest_bucket.clone(), default_request.clone());
+                let (algorithm, throttle) = (algorithm.clone(), throttle.clone());
                 let dest_key2 = dest_key.clone();
                 s3_request(
                     move || {
                         let request = default(&s3)
                             .copy_source(&copy_source)
                             .bucket(&dest_bucket)
-                            .key(&dest_key2);
+                            .key(&dest_key2)
+                            .customize()
+                            .config_override(no_sdk_retries());
                         async move {
                             Ok((
                                 async move { request.send().await.map(drop).map_err(Error::from) },
@@ -465,8 +485,9 @@ where
                         }
                     },
                     |_, size| size,
-                    n_retries,
+                    algorithm,
                     timeout_state.clone(),
+                    throttle,
                 )
                 .map_ok(move |(report, ())| CopiedObject {
                     report,
@@ -508,6 +529,65 @@ fn encode_copy_source_key(key: &str) -> String {
     utf8_percent_encode(key, COPY_SOURCE_ENCODE_SET).to_string()
 }
 
+/// Send one DeleteObjects request. S3 may respond with success but report errors for individual
+/// keys - in that case, `remaining` is narrowed down to the failed keys (so that a retry only
+/// deletes those), and an error is returned.
+async fn delete_objects(
+    s3: Client,
+    bucket: String,
+    objects: Vec<ObjectIdentifier>,
+    remaining: Arc<std::sync::Mutex<Vec<ObjectIdentifier>>>,
+) -> Result<(), Error> {
+    let output = s3
+        .delete_objects()
+        .bucket(bucket)
+        .delete(
+            Delete::builder()
+                .set_objects(Some(objects))
+                .quiet(true)
+                .build()
+                .unwrap(), // unwrap: shouldn't fail building because the keys come from S3
+        )
+        .customize()
+        .config_override(no_sdk_retries())
+        .send()
+        .await?;
+    let errors = output.errors();
+    if errors.is_empty() {
+        return Ok(());
+    }
+    let failed = errors
+        .iter()
+        .filter_map(|e| e.key())
+        .collect::<std::collections::HashSet<_>>();
+    remaining
+        .lock()
+        .unwrap()
+        .retain(|obj| failed.contains(obj.key()));
+    let classes = errors
+        .iter()
+        .map(|e| err::classify(e.code(), None))
+        .collect::<Vec<_>>();
+    let class = if classes.contains(&ErrorClass::Permanent) {
+        ErrorClass::Permanent
+    } else if classes.contains(&ErrorClass::Throttling) {
+        ErrorClass::Throttling
+    } else {
+        ErrorClass::Transient
+    };
+    Err(Error::DeleteObjectsPartial {
+        errors: errors
+            .iter()
+            .map(|e| err::KeyError {
+                key: e.key.clone(),
+                code: e.code.clone(),
+                message: e.message.clone(),
+            })
+            .collect(),
+        class,
+    })
+}
+
 impl<S> Stream for ListObjects<S>
 where
     S: Stream<Item = Result<ListObjectsV2Output, Error>> + Sized + Send + Unpin,
@@ -541,6 +621,7 @@ impl S3Algo {
         ListObjects {
             s3: self.s3.clone(),
             config: self.config.clone(),
+            throttle: self.throttle.clone(),
             stream,
             bucket,
             prefix: prefix.unwrap_or_default(),

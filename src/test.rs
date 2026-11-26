@@ -40,11 +40,12 @@ fn everything_is_sync_and_static() {
     verify(s3_request(
         || async move { Ok((async move { Ok(()) }, 0)) },
         |_, size| size,
-        5,
+        AlgorithmConfig::default(),
         Arc::new(Mutex::new(TimeoutState::new(
             AlgorithmConfig::default(),
             SpecificTimings::default_for_bytes(),
         ))),
+        Default::default(),
     ))
 }
 
@@ -301,4 +302,365 @@ async fn test_copy_files() {
             .await
             .unwrap();
     }
+}
+
+/// Requests received by `fake_s3`: (method, path and query, body)
+type Requests = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
+
+/// Minimal fake S3 HTTP server. `handler(method, path_and_query, body, n)` returns
+/// (status, body), where `n` is the number of the request (starting at 0).
+async fn fake_s3<H>(handler: H) -> (Client, Requests)
+where
+    H: Fn(&str, &str, &str, usize) -> (u16, String) + Send + Sync + 'static,
+{
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests: Requests = Default::default();
+    let requests2 = requests.clone();
+    let handler = Arc::new(handler);
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (requests, handler) = (requests2.clone(), handler.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (head, header_end) = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8_lossy(&buf[..i]).to_string(), i + 4);
+                    }
+                };
+                let content_length = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, v)| v.trim().parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_length {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+                let mut request_line = head.lines().next().unwrap().split(' ');
+                let method = request_line.next().unwrap().to_string();
+                let path = request_line.next().unwrap().to_string();
+                let n = {
+                    let mut requests = requests.lock().unwrap();
+                    requests.push((method.clone(), path.clone(), body.clone()));
+                    requests.len() - 1
+                };
+                let (status, response) = handler(&method, &path, &body, n);
+                let response = format!(
+                    "HTTP/1.1 {} X\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    response.len(),
+                    response
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    // A client *with* SDK retries, to check that S3Algo disables them
+    let config = aws_sdk_s3::config::Builder::new()
+        .behavior_version(aws_config::BehaviorVersion::latest())
+        .region(aws_sdk_s3::config::Region::new("eu-west-1"))
+        .credentials_provider(aws_sdk_s3::config::Credentials::new(
+            "a", "b", None, None, "test",
+        ))
+        .endpoint_url(format!("http://{}", addr))
+        .force_path_style(true)
+        .retry_config(aws_sdk_s3::config::retry::RetryConfig::standard().with_max_attempts(3))
+        .build();
+    (Client::from_conf(config), requests)
+}
+
+fn s3_error(code: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>{}</Code><Message>m</Message><RequestId>r</RequestId></Error>",
+        code
+    )
+}
+
+/// Fast backoffs for testing
+fn fast_config() -> Config {
+    Config {
+        algorithm: AlgorithmConfig {
+            base_timeout: 5.0,
+            retry_backoff: 0.01,
+            throttle_backoff: 0.1,
+            max_retry_backoff: 1.0,
+            n_retries: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn test_slowdown_is_retried_by_s3algo_with_backoff() {
+    let (s3, requests) = fake_s3(|_, _, _, n| {
+        if n < 2 {
+            (503, s3_error("SlowDown"))
+        } else {
+            (200, String::new())
+        }
+    })
+    .await;
+    let algo = S3Algo::with_config(s3, fast_config());
+    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reports2 = reports.clone();
+    let start = tokio::time::Instant::now();
+    algo.upload_files(
+        "bucket".into(),
+        std::iter::once(ObjectSource::data("x", "key".into())),
+        move |report| {
+            reports2.lock().unwrap().push(report);
+            async {}
+        },
+        |client| client.put_object(),
+    )
+    .await
+    .unwrap();
+    // 2x SlowDown, then success. All three attempts were made by S3Algo (not by the SDK)
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    assert_eq!(reports.lock().unwrap()[0].attempts, 3);
+    // Throttling backoff: [0.05, 0.1] + [0.1, 0.2] seconds
+    assert!(start.elapsed() >= Duration::from_millis(150));
+}
+
+#[tokio::test]
+async fn test_permanent_error_is_not_retried() {
+    let (s3, requests) = fake_s3(|_, _, _, _| (403, s3_error("AccessDenied"))).await;
+    let algo = S3Algo::with_config(s3, fast_config());
+    let err = algo
+        .upload_files(
+            "bucket".into(),
+            std::iter::once(ObjectSource::data("x", "key".into())),
+            |_| async {},
+            |client| client.put_object(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), ErrorClass::Permanent);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_slowdown_gives_up_after_n_retries() {
+    let (s3, requests) = fake_s3(|_, _, _, _| (503, s3_error("SlowDown"))).await;
+    let config = fast_config();
+    let n_retries = config.algorithm.n_retries;
+    let algo = S3Algo::with_config(s3, config);
+    let err = algo
+        .upload_files(
+            "bucket".into(),
+            std::iter::once(ObjectSource::data("x", "key".into())),
+            |_| async {},
+            |client| client.put_object(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), ErrorClass::Throttling);
+    assert_eq!(requests.lock().unwrap().len(), n_retries + 1);
+}
+
+#[tokio::test]
+async fn test_delete_all_retries_only_failed_keys() {
+    const LIST: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><Prefix></Prefix><KeyCount>3</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>a</Key><Size>1</Size></Contents><Contents><Key>b</Key><Size>1</Size></Contents><Contents><Key>c</Key><Size>1</Size></Contents></ListBucketResult>";
+    let n_deletes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n_deletes2 = n_deletes.clone();
+    let (s3, requests) = fake_s3(move |method, _, _, _| {
+        if method == "GET" {
+            return (200, LIST.to_string());
+        }
+        // First DeleteObjects: S3 reports SlowDown for key `b` only
+        if n_deletes2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            (200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Error><Key>b</Key><Code>SlowDown</Code><Message>m</Message></Error></DeleteResult>".to_string())
+        } else {
+            (200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>".to_string())
+        }
+    })
+    .await;
+    let algo = S3Algo::with_config(s3, fast_config());
+    let deleted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let deleted2 = deleted.clone();
+    algo.list_prefix("bucket".into(), None)
+        .delete_all(
+            |_| async {},
+            move |report| {
+                deleted2.lock().unwrap().push(report);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+
+    let deletes = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, _, _)| method == "POST")
+        .map(|(_, _, body)| body.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(deletes.len(), 2);
+    for key in ["a", "b", "c"] {
+        assert!(deletes[0].contains(&format!("<Key>{}</Key>", key)));
+    }
+    // The retry only contains the failed key
+    assert!(deletes[1].contains("<Key>b</Key>"));
+    assert!(!deletes[1].contains("<Key>a</Key>"));
+    assert!(!deletes[1].contains("<Key>c</Key>"));
+
+    let deleted = deleted.lock().unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].size, 3);
+    assert_eq!(deleted[0].attempts, 2);
+}
+
+#[tokio::test]
+async fn test_delete_all_fails_on_permanent_key_error() {
+    let (s3, _) = fake_s3(move |method, _, _, _| {
+        if method == "GET" {
+            (200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><IsTruncated>false</IsTruncated><Contents><Key>a</Key><Size>1</Size></Contents></ListBucketResult>".to_string())
+        } else {
+            (200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Error><Key>a</Key><Code>AccessDenied</Code><Message>m</Message></Error></DeleteResult>".to_string())
+        }
+    })
+    .await;
+    let algo = S3Algo::with_config(s3, fast_config());
+    let err = algo
+        .list_prefix("bucket".into(), None)
+        .delete_all(|_| async {}, |_| async {})
+        .await
+        .unwrap_err();
+    match err {
+        Error::DeleteObjectsPartial { errors, class } => {
+            assert_eq!(class, ErrorClass::Permanent);
+            assert_eq!(errors[0].key.as_deref(), Some("a"));
+            assert_eq!(errors[0].code.as_deref(), Some("AccessDenied"));
+        }
+        e => panic!("Unexpected error {}", e),
+    }
+}
+
+/// When one request is throttled, other concurrent requests must wait too.
+#[tokio::test(start_paused = true)]
+async fn test_throttling_pauses_all_requests() {
+    let throttle = Arc::new(Throttle::default());
+    let cfg = AlgorithmConfig {
+        throttle_backoff: 10.0,
+        max_retry_backoff: 10.0,
+        ..Default::default()
+    };
+    let timeout = || {
+        Arc::new(Mutex::new(TimeoutState::new(
+            cfg.clone(),
+            SpecificTimings::default_for_objects(),
+        )))
+    };
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts2 = attempts.clone();
+    let start = tokio::time::Instant::now();
+
+    // Request 1: throttled once, then succeeds
+    let throttled = s3_request(
+        move || {
+            let attempts = attempts2.clone();
+            async move {
+                Ok((
+                    async move {
+                        if attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                            Err(Error::Sdk {
+                                source: "SlowDown".into(),
+                                class: ErrorClass::Throttling,
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    1,
+                ))
+            }
+        },
+        |_, size| size,
+        cfg.clone(),
+        timeout(),
+        throttle.clone(),
+    );
+    // Request 2: starts after request 1 was throttled
+    let other = {
+        let throttle = throttle.clone();
+        let cfg = cfg.clone();
+        let timeout = timeout();
+        async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            s3_request(
+                move || async move { Ok((async move { Ok(start.elapsed()) }, 1)) },
+                |_, size| size,
+                cfg,
+                timeout,
+                throttle,
+            )
+            .await
+        }
+    };
+    let (throttled, other) = futures::join!(throttled, other);
+    throttled.unwrap();
+    let (_, other_sent_at) = other.unwrap();
+    // Throttling backoff is in [5, 10] seconds
+    assert!(
+        other_sent_at >= Duration::from_secs(5),
+        "Request was sent after {:?}, during throttling",
+        other_sent_at
+    );
+}
+
+#[test]
+fn test_error_classification() {
+    use err::classify;
+    assert_eq!(
+        classify(Some("SlowDown"), Some(503)),
+        ErrorClass::Throttling
+    );
+    assert_eq!(classify(None, Some(503)), ErrorClass::Throttling);
+    assert_eq!(
+        classify(Some("InternalError"), Some(500)),
+        ErrorClass::Transient
+    );
+    assert_eq!(classify(None, Some(502)), ErrorClass::Transient);
+    assert_eq!(
+        classify(Some("NoSuchKey"), Some(404)),
+        ErrorClass::Permanent
+    );
+    assert_eq!(
+        classify(Some("AccessDenied"), Some(403)),
+        ErrorClass::Permanent
+    );
+}
+
+#[test]
+fn test_retry_backoff_has_jitter_and_cap() {
+    let cfg = AlgorithmConfig::default();
+    for attempt in 1..20 {
+        let d = (cfg.throttle_backoff * 2f64.powi(attempt as i32 - 1)).min(cfg.max_retry_backoff);
+        let backoff = retry_backoff(&cfg, ErrorClass::Throttling, attempt).as_secs_f64();
+        assert!(
+            backoff >= d / 2.0 && backoff <= d,
+            "{} not in [{}, {}]",
+            backoff,
+            d / 2.0,
+            d
+        );
+    }
+    let backoffs = (0..10)
+        .map(|_| retry_backoff(&cfg, ErrorClass::Transient, 3))
+        .collect::<std::collections::HashSet<_>>();
+    assert!(backoffs.len() > 1, "No jitter");
 }

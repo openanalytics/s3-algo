@@ -9,6 +9,10 @@ pub struct Config {
     /// Maximum number of simultaneous download requests
     pub download_parallelization: usize,
 
+    /// Maximum number of simultaneous DeleteObjects requests (each deleting up to 1000 objects)
+    /// in `delete_all`. Note that S3 allows ~3500 deleted objects per second per prefix.
+    pub delete_parallelization: usize,
+
     pub algorithm: AlgorithmConfig,
 
     /// The "unit" of a delete request is number of objects
@@ -26,6 +30,7 @@ impl Default for Config {
         Self {
             copy_parallelization: 20,
             download_parallelization: 20,
+            delete_parallelization: 4,
             algorithm: Default::default(),
             delete_requests: SpecificTimings {
                 seconds_per_unit: 0.2,
@@ -54,6 +59,21 @@ pub struct AlgorithmConfig {
     /// Number of times to retry a single request before giving up
     pub n_retries: usize,
 
+    /// Initial backoff (seconds) before retrying after a transient error (timeout, 5xx, ...).
+    /// Doubles with each retry, up to `max_retry_backoff`, with random jitter.
+    #[serde(default = "default_retry_backoff")]
+    pub retry_backoff: f64,
+
+    /// Initial backoff (seconds) after S3 throttled a request (`SlowDown`). Doubles with each
+    /// retry, up to `max_retry_backoff`, with random jitter. All other requests of the same
+    /// `S3Algo` are paused during this backoff, too.
+    #[serde(default = "default_throttle_backoff")]
+    pub throttle_backoff: f64,
+
+    /// Maximum backoff (seconds) between retries.
+    #[serde(default = "default_max_retry_backoff")]
+    pub max_retry_backoff: f64,
+
     /// To estimate the upload speed incrementally, we use an exponential average:
     /// `new_avg_speed = avg_power * new_speed + (1 - avg_power) * avg_speed`.
     ///
@@ -69,8 +89,20 @@ impl Default for AlgorithmConfig {
             backoff: 1.5,
             n_retries: 8,
             avg_power: 0.7,
+            retry_backoff: default_retry_backoff(),
+            throttle_backoff: default_throttle_backoff(),
+            max_retry_backoff: default_max_retry_backoff(),
         }
     }
+}
+fn default_retry_backoff() -> f64 {
+    0.1
+}
+fn default_throttle_backoff() -> f64 {
+    1.0
+}
+fn default_max_retry_backoff() -> f64 {
+    20.0
 }
 
 /// These settings are specific to the kind of operation we do. For example delete or put in S3.
