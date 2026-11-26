@@ -23,6 +23,7 @@ walkdir = "2.2.9"
 aws-sdk-s3 = "1.159.0"
 aws-config = "1.13.2"
 aws-smithy-types-convert = {version = "0.60.11", features = ["convert-streams"]}
+percent-encoding = "2.3"
 
 [target.'cfg(windows)'.dependencies]
 # only needed on windows for substituting \ with / in paths

@@ -136,117 +136,169 @@ async fn upload_test_files(s3: S3Algo, parent: &Path, n_files: usize) -> Result<
     Ok(dir_key)
 }
 
-// TODO uncomment after rewriting move_all function ETC
-/*
+async fn get_object_contents(s3: &Client, bucket: &str, key: &str) -> Result<Vec<u8>, Error> {
+    let response = s3.get_object().bucket(bucket).key(key).send().await?;
+    let mut content = Vec::new();
+    response
+        .body
+        .into_async_read()
+        .read_to_end(&mut content)
+        .await
+        .unwrap();
+    Ok(content)
+}
+
+/// Keys that need URL-encoding in the `x-amz-copy-source` header
+const SPECIAL_KEYS: &[&str] = &[
+    "with space.txt",
+    "plus+sign.txt",
+    "unicode-æøå.txt",
+    "a%20b?c#d.txt",
+];
+
+async fn upload_special_files(algo: &S3Algo, prefix: &str) {
+    let files = SPECIAL_KEYS.iter().map({
+        let prefix = prefix.to_owned();
+        move |name| ObjectSource::data(name.as_bytes().to_vec(), format!("{}/{}", prefix, name))
+    });
+    algo.upload_files(
+        "test-bucket".into(),
+        files.collect::<Vec<_>>().into_iter(),
+        |_| async move {},
+        |client| client.put_object(),
+    )
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn test_move_files() {
     const N_FILES: usize = 100;
     let s3 = testing_sdk_client().await;
     let algo = S3Algo::new(s3.clone());
-    let tmp_dir = tempfile::Builder::new().prefix("s3-testing").tempdir().unwrap();
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("s3-testing")
+        .tempdir()
+        .unwrap();
     let prefix = upload_test_files(algo.clone(), tmp_dir.path(), N_FILES)
         .await
         .unwrap();
-    let new_prefix = PathBuf::from("haha/lala");
-    println!(
-        "Move prefix {} to {}",
-        prefix.display(),
-        new_prefix.display()
-    );
+    let prefix = prefix.to_str().unwrap().to_owned();
+    upload_special_files(&algo, &prefix).await;
+    let new_prefix = format!("test_move_files/{}", rand_string(8));
+    println!("Move prefix {} to {}", prefix, new_prefix);
 
-    // TODO try also the following more manual way of doing the same
-    /*
-    algo.list_prefix("test-bucket".into(), format!("{}", prefix.display()))
-        .boxed() // hope we can remove boxed() soon (it's for reducing type size)
-        .move_all(
-            move |key| {
-                let key = PathBuf::from(key);
-                let name = key.file_name().unwrap();
-                format!("{}/{}", new_prefix2.display(), name.to_str().unwrap())
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    */
-    algo.list_prefix("test-bucket".into(), prefix.to_str().map(|x| x.to_owned()))
-        .boxed() // hope we can remove boxed() soon (it's for reducing type size)
+    let n_moved = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n_moved2 = n_moved.clone();
+    algo.list_prefix("test-bucket".into(), Some(prefix.clone()))
         .move_to_prefix(
             None,
-            new_prefix.to_str().unwrap().to_owned(),
-            Default::default,
+            new_prefix.clone(),
+            move |_| {
+                n_moved2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async {}
+            },
+            |client| client.copy_object(),
         )
-        .boxed()
         .await
         .unwrap();
+    assert_eq!(
+        n_moved.load(std::sync::atomic::Ordering::Relaxed),
+        N_FILES + SPECIAL_KEYS.len()
+    );
 
     // Check that all files are under `new_prefix` and not under `prefix`
-    for i in 0..N_FILES {
-        let key = new_prefix.join(format!("img_{}.tif", i));
-        let response = s3.get_object(GetObjectRequest {
-            bucket: "test-bucket".to_string(),
-            key: key.to_str().unwrap().to_string(),
-            ..Default::default()
-        });
-        let _ = response.await.unwrap();
-
-        let key = prefix.join(format!("img_{}.tif", i));
-        let response = s3.get_object(GetObjectRequest {
-            bucket: "test-bucket".to_string(),
-            key: key.to_str().unwrap().to_string(),
-            ..Default::default()
-        });
-        let _ = response.await.unwrap_err();
+    let names = (0..N_FILES)
+        .map(|i| format!("img_{}.tif", i))
+        .chain(SPECIAL_KEYS.iter().map(|x| x.to_string()));
+    for name in names {
+        get_object_contents(&s3, "test-bucket", &format!("{}/{}", new_prefix, name))
+            .await
+            .unwrap();
+        get_object_contents(&s3, "test-bucket", &format!("{}/{}", prefix, name))
+            .await
+            .unwrap_err();
     }
-}
-*/
 
-// TODO: uncomment after rewriting copy_all function
-/*
+    algo.list_prefix("test-bucket".into(), Some(new_prefix))
+        .delete_all(|_| async {}, |_| async {})
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn test_copy_files() {
     const N_FILES: usize = 100;
-    let s3 = testing_s3_client();
+    let s3 = testing_sdk_client().await;
     let algo = S3Algo::new(s3.clone());
-    let tmp_dir = tempfile::Builder::new().prefix("s3-testing").tempdir().unwrap();
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("s3-testing")
+        .tempdir()
+        .unwrap();
     let prefix = upload_test_files(algo.clone(), tmp_dir.path(), N_FILES)
         .await
         .unwrap();
+    let prefix = prefix.to_str().unwrap().to_owned();
+    upload_special_files(&algo, &prefix).await;
+    let n_total = N_FILES + SPECIAL_KEYS.len();
 
-    let n = Arc::new(std::sync::Mutex::new(0_usize));
-    let m = n.clone();
-    algo.list_prefix("test-bucket".into(), prefix.to_str().unwrap().to_owned())
-        .boxed() // hope we can remove boxed() soon (it's for reducing type size)
+    let n_mapped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n_mapped2 = n_mapped.clone();
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let reports2 = reports.clone();
+    algo.list_prefix("test-bucket".into(), Some(prefix.clone()))
         .copy_all(
             Some("test-bucket2".into()),
             move |key| {
-                *m.lock().unwrap() += 1;
+                n_mapped2.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 format!("test_copy_files/{}", key)
             },
-            Default::default,
+            move |report| {
+                let reports = reports2.clone();
+                async move { reports.lock().await.push(report) }
+            },
+            |client| client.copy_object(),
         )
-        .boxed()
         .await
         .unwrap();
-    assert_eq!(*n.lock().unwrap(), N_FILES);
+    assert_eq!(n_mapped.load(std::sync::atomic::Ordering::Relaxed), n_total);
 
-    // Check that all objects are present in both buckets
-    for i in 0..N_FILES {
-        let key = format!("test_copy_files/{}/img_{}.tif", prefix.display(), i);
-        let response = s3.get_object(GetObjectRequest {
-            bucket: "test-bucket2".to_string(),
-            key,
-            ..Default::default()
-        });
-        let _ = response.await.unwrap();
+    // Progress was reported once per object, with sequence numbers 0..n and sizes in bytes
+    let reports = reports.lock().await;
+    assert_eq!(reports.len(), n_total);
+    let mut seqs = reports.iter().map(|r| r.seq).collect::<Vec<_>>();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (0..n_total).collect::<Vec<_>>());
+    let total_bytes: usize = reports.iter().map(|r| r.size).sum();
+    let expected_bytes =
+        N_FILES * "file contents".len() + SPECIAL_KEYS.iter().map(|x| x.len()).sum::<usize>();
+    assert_eq!(total_bytes, expected_bytes);
 
-        let key = prefix.join(format!("img_{}.tif", i));
-        let response = s3.get_object(GetObjectRequest {
-            bucket: "test-bucket".to_string(),
-            key: key.to_str().unwrap().to_string(),
-            ..Default::default()
-        });
-        let _ = response.await.unwrap();
+    // Check that all objects are present in both buckets, with the right contents
+    let expected = (0..N_FILES)
+        .map(|i| (format!("img_{}.tif", i), b"file contents".to_vec()))
+        .chain(
+            SPECIAL_KEYS
+                .iter()
+                .map(|x| (x.to_string(), x.as_bytes().to_vec())),
+        );
+    for (name, contents) in expected {
+        let key = format!("{}/{}", prefix, name);
+        let copied = get_object_contents(&s3, "test-bucket2", &format!("test_copy_files/{}", key))
+            .await
+            .unwrap();
+        assert_eq!(copied, contents);
+        let original = get_object_contents(&s3, "test-bucket", &key).await.unwrap();
+        assert_eq!(original, contents);
+    }
+
+    for (bucket, prefix) in [
+        ("test-bucket", prefix.clone()),
+        ("test-bucket2", format!("test_copy_files/{}", prefix)),
+    ] {
+        algo.list_prefix(bucket.into(), Some(prefix))
+            .delete_all(|_| async {}, |_| async {})
+            .await
+            .unwrap();
     }
 }
-*/

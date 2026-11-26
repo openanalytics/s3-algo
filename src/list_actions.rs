@@ -1,10 +1,12 @@
 use super::*;
+use aws_sdk_s3::operation::copy_object::builders::CopyObjectFluentBuilder;
 use aws_sdk_s3::operation::list_objects_v2::ListObjectsV2Output;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{Delete, Object, ObjectIdentifier, ObjectStorageClass};
 use aws_smithy_types_convert::stream::PaginationStreamExt;
 use futures::future::ok;
 use futures::stream::Stream;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -285,19 +287,140 @@ where
         }
     }
 
-    /*
-    /// This function exists to provide a stream to copy all objects, for both `copy_all` and
-    /// `move_all`. The `String` that is the stream's `Item` is the _source key_. An `Ok` value
-    /// thus signals (relevant when used in `move_all`) that a certain key is ready for deletion.
+    /// Copy all listed objects (server-side, with `CopyObject`), to a different S3 location as
+    /// defined by `dest_bucket` and `mapping`. If `dest_bucket` is `None`, objects are copied
+    /// within the same bucket.
+    ///
+    /// Works like [`S3Algo::upload_files`]: up to `config.copy_parallelization` requests are in
+    /// flight at any time, each with an adaptive timeout (estimated from the throughput of
+    /// previous copies, in bytes) and retries with backoff.
+    ///
+    /// `mapping`: maps a source key to a destination key.
+    /// `progress`: called after each successful copy. `RequestReport::size` is the size of the
+    /// object in bytes.
+    /// `default_request`: constructs the default request - the fields `copy_source`, `bucket`
+    /// and `key` are overwritten.
+    ///
+    /// Note: `CopyObject` only supports objects up to 5 GB.
+    pub async fn copy_all<F, P, Fut, R>(
+        self,
+        dest_bucket: Option<String>,
+        mapping: F,
+        progress: P,
+        default_request: R,
+    ) -> Result<(), Error>
+    where
+        F: Fn(&str) -> String + Clone + Send + Sync + 'static,
+        P: Fn(RequestReport) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+        R: Fn(&Client) -> CopyObjectFluentBuilder + Clone + Unpin + Sync + Send + 'static,
+    {
+        self.copy_all_stream(dest_bucket, mapping, default_request)
+            .try_for_each(move |copied| progress(copied.report).map(Ok))
+            .await
+    }
+
+    /// Like [`copy_all`](Self::copy_all), but deletes each source object once it has been
+    /// successfully copied. `progress` is called after each object is both copied and deleted,
+    /// with the `RequestReport` of the copy request.
+    pub async fn move_all<F, P, Fut, R>(
+        self,
+        dest_bucket: Option<String>,
+        mapping: F,
+        progress: P,
+        default_request: R,
+    ) -> Result<(), Error>
+    where
+        F: Fn(&str) -> String + Clone + Send + Sync + 'static,
+        P: Fn(RequestReport) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+        R: Fn(&Client) -> CopyObjectFluentBuilder + Clone + Unpin + Sync + Send + 'static,
+    {
+        let s3 = self.s3.clone();
+        let src_bucket = self.bucket.clone();
+        let dest_bucket = dest_bucket.unwrap_or_else(|| src_bucket.clone());
+        let parallelization = self.config.copy_parallelization;
+        let n_retries = self.config.algorithm.n_retries;
+        let timeout_state = Arc::new(Mutex::new(TimeoutState::new(
+            self.config.algorithm.clone(),
+            self.config.delete_requests.clone(),
+        )));
+
+        self.copy_all_stream(Some(dest_bucket.clone()), mapping, default_request)
+            .map_ok(move |copied| {
+                let (s3, src_bucket, timeout_state) =
+                    (s3.clone(), src_bucket.clone(), timeout_state.clone());
+                let is_same_object = src_bucket == dest_bucket && copied.src_key == copied.dest_key;
+                async move {
+                    // Never delete the source if it is also the destination.
+                    if !is_same_object {
+                        let key = copied.src_key.clone();
+                        let (report, ()) = s3_request(
+                            move || {
+                                let request = s3.delete_object().bucket(&src_bucket).key(&key);
+                                async move {
+                                    Ok((
+                                        async move {
+                                            request.send().await.map(drop).map_err(Error::from)
+                                        },
+                                        1,
+                                    ))
+                                }
+                            },
+                            |_, size| size,
+                            n_retries,
+                            timeout_state.clone(),
+                        )
+                        .await?;
+                        timeout_state.lock().await.update(&report);
+                    }
+                    Ok(copied.report)
+                }
+                .boxed()
+            })
+            .try_buffer_unordered(parallelization)
+            .try_for_each(move |report| progress(report).map(Ok))
+            .await
+    }
+
+    /// Move all listed objects by substituting their common prefix (the prefix given to
+    /// [`S3Algo::list_prefix`]) with `new_prefix`.
+    pub async fn move_to_prefix<P, Fut, R>(
+        self,
+        dest_bucket: Option<String>,
+        new_prefix: String,
+        progress: P,
+        default_request: R,
+    ) -> Result<(), Error>
+    where
+        P: Fn(RequestReport) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+        R: Fn(&Client) -> CopyObjectFluentBuilder + Clone + Unpin + Sync + Send + 'static,
+    {
+        let old_prefix = self.prefix.clone();
+        let substitute_prefix = move |source: &str| {
+            format!(
+                "{}{}",
+                new_prefix,
+                source.strip_prefix(old_prefix.as_str()).unwrap_or(source)
+            )
+        };
+        self.move_all(dest_bucket, substitute_prefix, progress, default_request)
+            .await
+    }
+
+    /// Copies all listed objects with up to `copy_parallelization` concurrent requests, yielding
+    /// one `CopiedObject` per successful copy (in order of completion). Shared by `copy_all` and
+    /// `move_all`.
     fn copy_all_stream<F, R>(
         self,
         dest_bucket: Option<String>,
         mapping: F,
         default_request: R,
-    ) -> impl Stream<Item = Result<String, Error>>
+    ) -> impl Stream<Item = Result<CopiedObject, Error>> + Send
     where
-        F: Fn(&str) -> String + Clone + Send + Sync + Unpin + 'static,
-        R: Fn() -> CopyObjectRequest + Clone + Unpin + Sync + Send + 'static,
+        F: Fn(&str) -> String + Clone + Send + Sync + 'static,
+        R: Fn(&Client) -> CopyObjectFluentBuilder + Clone + Unpin + Sync + Send + 'static,
     {
         let ListObjects {
             s3,
@@ -306,133 +429,83 @@ where
             stream,
             prefix: _,
         } = self;
-        let timeout = Arc::new(Mutex::new(TimeoutState::new(
+        let n_retries = config.algorithm.n_retries;
+        let timeout_state = Arc::new(Mutex::new(TimeoutState::new(
             config.algorithm.clone(),
             config.put_requests.clone(),
         )));
-        let n_retries = config.algorithm.n_retries;
+        let timeout_state2 = timeout_state.clone();
         let dest_bucket = dest_bucket.unwrap_or_else(|| bucket.clone());
+
         stream
-            .try_filter_map(|response| ok(response.1.contents))
+            .try_filter_map(|response| ok(response.contents))
             .map_ok(|x| stream::iter(x).map(Ok))
             .try_flatten()
             .try_filter_map(|obj| {
-                // Just filter out any object that does not have both of `key` and `size`
                 let Object { key, size, .. } = obj;
-                ok(key.and_then(|key| size.map(|size| (key, size))))
+                ok(key.map(|key| (key, size.unwrap_or(0).max(0) as usize)))
             })
-            .and_then(move |(key, size)| {
-                let (s3, timeout) = (s3.clone(), timeout.clone());
-                let request = CopyObjectRequest {
-                    copy_source: format!("{}/{}", bucket, key),
-                    bucket: dest_bucket.clone(),
-                    key: mapping(&key),
-                    ..default_request()
-                };
-                // println!("COPY REQUEST\n{:#?}", request);
+            .map_ok(move |(src_key, size)| {
+                let copy_source = format!("{}/{}", bucket, encode_copy_source_key(&src_key));
+                let dest_key = mapping(&src_key);
+                let (s3, dest_bucket, default) =
+                    (s3.clone(), dest_bucket.clone(), default_request.clone());
+                let dest_key2 = dest_key.clone();
                 s3_request(
                     move || {
-                        let (s3, request) = (s3.clone(), request.clone());
+                        let request = default(&s3)
+                            .copy_source(&copy_source)
+                            .bucket(&dest_bucket)
+                            .key(&dest_key2);
                         async move {
-                            let (s3, request) = (s3.clone(), request.clone());
-                            Ok((async move{s3.copy_object(request).context(err::CopyObject).await}, size as usize))
+                            Ok((
+                                async move { request.send().await.map(drop).map_err(Error::from) },
+                                size,
+                            ))
                         }
                     },
                     |_, size| size,
                     n_retries,
-                    timeout,
+                    timeout_state.clone(),
                 )
-                .map_ok(|_| key)
-            })
-    }
-
-    /// Copy all listed objects, to a different S3 location as defined in `mapping` and
-    /// `dest_bucket`.
-    /// If `other_bucket` is not provided, copy to same bucket
-    pub fn copy_all<F, R>(
-        self,
-        dest_bucket: Option<String>,
-        mapping: F,
-        default_request: R,
-    ) -> impl Future<Output = Result<(), Error>>
-    where
-        F: Fn(&str) -> String + Clone + Send + Sync + Unpin + 'static,
-        R: Fn() -> CopyObjectRequest + Clone + Unpin + Sync + Send + 'static,
-    {
-        self.copy_all_stream(dest_bucket, mapping, default_request)
-            .try_for_each(|_| async { Ok(()) })
-    }
-    // TODO: Is it possible to change copy_all so that we can move_all by just chaining copy_all
-    // and delete_all? Then copy_all would need to return a stream of old keys, but does that make
-    // sense in general?
-    // For now, this is code duplication.
-    pub fn move_all<F, R>(
-        self,
-        dest_bucket: Option<String>,
-        mapping: F,
-        default_request: R,
-    ) -> impl Future<Output = Result<(), Error>>
-    where
-        F: Fn(&str) -> String + Clone + Send + Sync + Unpin + 'static,
-        R: Fn() -> CopyObjectRequest + Clone + Unpin + Sync + Send + 'static,
-    {
-        let src_bucket = self.bucket.clone();
-        let timeout = Arc::new(Mutex::new(TimeoutState::new(
-            self.config.algorithm.clone(),
-            self.config.delete_requests.clone(),
-        )));
-        let n_retries = self.config.algorithm.n_retries;
-        let s3 = self.s3.clone();
-        self.copy_all_stream(dest_bucket, mapping, default_request)
-            .and_then(move |src_key| {
-                let delete_request = DeleteObjectRequest {
-                    bucket: src_bucket.clone(),
-                    key: src_key,
-                    ..Default::default()
-                };
-                let (s3, timeout) = (s3.clone(), timeout.clone());
-                s3_request(
-                    move || {
-                        let (s3, delete_request) = (s3.clone(), delete_request.clone());
-                        async move {
-                            let (s3, delete_request) = (s3.clone(), delete_request.clone());
-                            Ok((
-                                async move {
-                                    s3.delete_object(delete_request)
-                                        .context(err::DeleteObject)
-                                        .await
-                                },
-                                1,
-                            ))
-                        }
-                    },
-                    |_, _| 1,
-                    n_retries,
-                    timeout,
-                )
-                .map_ok(drop)
+                .map_ok(move |(report, ())| CopiedObject {
+                    report,
+                    src_key,
+                    dest_key,
+                })
                 .boxed()
             })
-            .try_for_each(|_| async { Ok(()) })
-            .boxed()
+            .try_buffer_unordered(config.copy_parallelization)
+            .zip(stream::iter(0..))
+            .map(|(result, i)| result.map(|copied| (i, copied)))
+            .and_then(move |(i, mut copied)| {
+                let timeout_state = timeout_state2.clone();
+                async move {
+                    copied.report.seq = i;
+                    timeout_state.lock().await.update(&copied.report);
+                    Ok(copied)
+                }
+            })
     }
-    /// Move all listed objects by substituting their common prefix with `new_prefix`.
-    pub fn move_to_prefix<R>(
-        self,
-        dest_bucket: Option<String>,
-        new_prefix: String,
-        default_request: R,
-    ) -> impl Future<Output = Result<(), Error>>
-    where
-        R: Fn() -> CopyObjectRequest + Clone + Unpin + Sync + Send + 'static,
-    {
-        let old_prefix = self.prefix.clone();
-        let substitute_prefix =
-            move |source: &str| format!("{}{}", new_prefix, source.trim_start_matches(&old_prefix));
-        self.move_all(dest_bucket, substitute_prefix, default_request)
-            .boxed()
-    }
-    */
+}
+
+struct CopiedObject {
+    report: RequestReport,
+    src_key: String,
+    dest_key: String,
+}
+
+/// The `x-amz-copy-source` header must be URL-encoded. Keep `/` so that key "directories" are
+/// preserved.
+const COPY_SOURCE_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b'/');
+
+fn encode_copy_source_key(key: &str) -> String {
+    utf8_percent_encode(key, COPY_SOURCE_ENCODE_SET).to_string()
 }
 
 impl<S> Stream for ListObjects<S>
@@ -458,7 +531,7 @@ impl S3Algo {
             .s3
             .list_objects_v2()
             .bucket(bucket.clone())
-            .set_prefix(prefix)
+            .set_prefix(prefix.clone())
             .into_paginator()
             .send();
         let stream = PaginationStreamExt::into_stream_03x(stream)
@@ -470,7 +543,7 @@ impl S3Algo {
             config: self.config.clone(),
             stream,
             bucket,
-            prefix: String::new(),
+            prefix: prefix.unwrap_or_default(),
         }
     }
 }
