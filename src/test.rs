@@ -307,6 +307,377 @@ async fn test_copy_files() {
 /// Requests received by `fake_s3`: (method, path and query, body)
 type Requests = Arc<std::sync::Mutex<Vec<(String, String, String)>>>;
 
+#[tokio::test]
+async fn test_two_phase_move() {
+    const N_FILES: usize = 30;
+    let s3 = testing_sdk_client().await;
+    let algo = S3Algo::new(s3.clone());
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("s3-testing")
+        .tempdir()
+        .unwrap();
+    let prefix = upload_test_files(algo.clone(), tmp_dir.path(), N_FILES)
+        .await
+        .unwrap();
+    let prefix = prefix.to_str().unwrap().to_owned();
+    upload_special_files(&algo, &prefix).await;
+    let n_total = N_FILES + SPECIAL_KEYS.len();
+    let expected_bytes =
+        N_FILES * "file contents".len() + SPECIAL_KEYS.iter().map(|x| x.len()).sum::<usize>();
+
+    // Several pages
+    let n_pages = algo
+        .list_prefix_paged("test-bucket".into(), Some(prefix.clone()), Some(7))
+        .try_fold(0, |n, _| async move { Ok(n + 1) })
+        .await
+        .unwrap();
+    assert!(n_pages > 1);
+    let listed = algo
+        .list_prefix_paged("test-bucket".into(), Some(prefix.clone()), Some(7))
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(listed.bucket, "test-bucket");
+    assert_eq!(listed.prefix, prefix);
+    assert_eq!(listed.objects.len(), n_total);
+    assert_eq!(listed.total_size(), expected_bytes as u64);
+    assert!(listed.objects.iter().all(|o| o.e_tag.is_some()));
+
+    // Uploaded after the listing: must be neither copied nor deleted
+    let late_key = format!("{}/late.txt", prefix);
+    s3.put_object()
+        .bucket("test-bucket")
+        .key(&late_key)
+        .body(b"late".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+
+    let progressed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progressed2 = progressed.clone();
+    let dest_prefix = format!("test_two_phase_move/{}", rand_string(8));
+    let dest_prefix2 = dest_prefix.clone();
+    let copied = algo
+        .copy_objects(
+            &listed,
+            Some("test-bucket2".into()),
+            move |key| format!("{}/{}", dest_prefix2, key),
+            move |copied| {
+                progressed2.lock().unwrap().push(copied.src_key);
+                async {}
+            },
+            |client| client.copy_object(),
+        )
+        .await
+        .unwrap();
+
+    let mut listed_keys = listed
+        .objects
+        .iter()
+        .map(|o| o.key.clone())
+        .collect::<Vec<_>>();
+    listed_keys.sort();
+    let mut copied_keys = copied.iter().map(|c| c.src_key.clone()).collect::<Vec<_>>();
+    copied_keys.sort();
+    assert_eq!(copied_keys, listed_keys);
+    let mut progressed = progressed.lock().unwrap().clone();
+    progressed.sort();
+    assert_eq!(progressed, listed_keys);
+    for c in &copied {
+        let listed = listed.objects.iter().find(|o| o.key == c.src_key).unwrap();
+        assert_eq!(c.dest_key, format!("{}/{}", dest_prefix, c.src_key));
+        assert_eq!(c.size, listed.size);
+        assert_eq!(c.src_e_tag, listed.e_tag);
+    }
+    get_object_contents(
+        &s3,
+        "test-bucket2",
+        &format!("{}/{}", dest_prefix, late_key),
+    )
+    .await
+    .unwrap_err();
+
+    let n_deleted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n_deleted2 = n_deleted.clone();
+    algo.delete_keys("test-bucket".into(), &copied, move |report| {
+        n_deleted2.fetch_add(report.size, std::sync::atomic::Ordering::SeqCst);
+        async {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(n_deleted.load(std::sync::atomic::Ordering::SeqCst), n_total);
+
+    // Only the late object remains at the source, and everything is at the destination
+    let remaining = algo
+        .list_prefix("test-bucket".into(), Some(prefix.clone()))
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        remaining
+            .objects
+            .iter()
+            .map(|o| o.key.as_str())
+            .collect::<Vec<_>>(),
+        vec![late_key.as_str()]
+    );
+    for c in &copied {
+        get_object_contents(&s3, "test-bucket2", &c.dest_key)
+            .await
+            .unwrap();
+    }
+
+    for (bucket, prefix) in [("test-bucket", prefix), ("test-bucket2", dest_prefix)] {
+        algo.list_prefix(bucket.into(), Some(prefix))
+            .delete_all(|_| async {}, |_| async {})
+            .await
+            .unwrap();
+    }
+}
+
+/// An object overwritten after listing is not copied (the copy is conditional on the ETag).
+#[tokio::test]
+async fn test_copy_objects_requires_listed_version() {
+    let s3 = testing_sdk_client().await;
+    let algo = S3Algo::new(s3.clone());
+    let prefix = format!(
+        "test_copy_objects_requires_listed_version/{}",
+        rand_string(8)
+    );
+    for key in ["a", "b"] {
+        s3.put_object()
+            .bucket("test-bucket")
+            .key(format!("{}/{}", prefix, key))
+            .body(b"original".to_vec().into())
+            .send()
+            .await
+            .unwrap();
+    }
+    let listed = algo
+        .list_prefix("test-bucket".into(), Some(prefix.clone()))
+        .collect()
+        .await
+        .unwrap();
+    s3.put_object()
+        .bucket("test-bucket")
+        .key(format!("{}/b", prefix))
+        .body(b"modified".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+
+    let progressed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progressed2 = progressed.clone();
+    let err = algo
+        .copy_objects(
+            &listed,
+            Some("test-bucket2".into()),
+            |key| key.to_owned(),
+            move |copied| {
+                progressed2.lock().unwrap().push(copied.src_key);
+                async {}
+            },
+            |client| client.copy_object(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), ErrorClass::Permanent);
+    assert_eq!(*progressed.lock().unwrap(), vec![format!("{}/a", prefix)]);
+    get_object_contents(&s3, "test-bucket2", &format!("{}/b", prefix))
+        .await
+        .unwrap_err();
+
+    for bucket in ["test-bucket", "test-bucket2"] {
+        algo.list_prefix(bucket.into(), Some(prefix.clone()))
+            .delete_all(|_| async {}, |_| async {})
+            .await
+            .unwrap();
+    }
+}
+
+fn listed_objects(keys: &[&str]) -> ListedObjects {
+    ListedObjects {
+        bucket: "bucket".into(),
+        prefix: String::new(),
+        objects: keys
+            .iter()
+            .map(|key| ListedObject {
+                key: key.to_string(),
+                size: 1,
+                e_tag: Some(format!("\"etag-{}\"", key)),
+                storage_class: None,
+            })
+            .collect(),
+    }
+}
+
+const COPY_RESULT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><ETag>\"x\"</ETag></CopyObjectResult>";
+const DELETE_RESULT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></DeleteResult>";
+
+#[tokio::test]
+async fn test_identity_mapping_and_empty_input_make_no_requests() {
+    let (s3, requests) = fake_s3(|_, _, _, _| (500, s3_error("InternalError"))).await;
+    let algo = S3Algo::with_config(s3, fast_config());
+    let listed = listed_objects(&["a", "b"]);
+
+    fn verify_send<T: Send>(t: T) -> T {
+        t
+    }
+    let copied = verify_send(algo.copy_objects(
+        &listed,
+        None,
+        |key| key.to_owned(),
+        |_| async {},
+        |client| client.copy_object(),
+    ))
+    .await
+    .unwrap();
+    assert!(copied.is_empty());
+    verify_send(algo.delete_keys("bucket".into(), &copied, |_| async {}))
+        .await
+        .unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_copy_objects_stops_on_first_error() {
+    let handler = |method: &str, path: &str, _: &str, _| {
+        assert_eq!(method, "PUT");
+        if path.split('?').next().unwrap().ends_with("/bad") {
+            (403, s3_error("AccessDenied"))
+        } else {
+            (200, COPY_RESULT.to_string())
+        }
+    };
+
+    // Sequential: nothing after the failing object is copied
+    let (s3, requests) = fake_s3(handler).await;
+    let config = Config {
+        copy_parallelization: 1,
+        ..fast_config()
+    };
+    let algo = S3Algo::with_config(s3, config);
+    let n_progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n_progress2 = n_progress.clone();
+    let err = algo
+        .copy_objects(
+            &listed_objects(&["bad", "a", "b"]),
+            Some("dest".into()),
+            |key| key.to_owned(),
+            move |_| {
+                n_progress2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {}
+            },
+            |client| client.copy_object(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), ErrorClass::Permanent);
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(n_progress.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Concurrent: copies in flight when the error occurs are completed and reported
+    let (s3, requests) = fake_s3(handler).await;
+    let algo = S3Algo::with_config(s3, fast_config());
+    let progressed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progressed2 = progressed.clone();
+    algo.copy_objects(
+        &listed_objects(&["a", "bad", "b"]),
+        Some("dest".into()),
+        |key| key.to_owned(),
+        move |copied| {
+            progressed2.lock().unwrap().push(copied.src_key);
+            async {}
+        },
+        |client| client.copy_object(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    let mut progressed = progressed.lock().unwrap().clone();
+    progressed.sort();
+    assert_eq!(progressed, vec!["a", "b"]);
+}
+
+#[tokio::test]
+async fn test_delete_keys_batches_and_retries() {
+    let slowed_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (s3, requests) = fake_s3(move |method, path, body, _| {
+        assert_eq!(method, "POST");
+        assert!(path.starts_with("/bucket") && path.contains("delete"), "{}", path);
+        if body.contains("<Key>k1500</Key>")
+            && !slowed_down.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            (200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Error><Key>k1500</Key><Code>SlowDown</Code><Message>m</Message></Error></DeleteResult>".to_string())
+        } else {
+            (200, DELETE_RESULT.to_string())
+        }
+    })
+    .await;
+    let algo = S3Algo::with_config(s3, fast_config());
+    let keys = (0..2500)
+        .map(|i| format!("k{}", i))
+        .chain(std::iter::once("k0".to_string()));
+    let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reports2 = reports.clone();
+    algo.delete_keys("bucket".into(), keys, move |report| {
+        reports2.lock().unwrap().push(report);
+        async {}
+    })
+    .await
+    .unwrap();
+
+    let bodies = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, body)| body.clone())
+        .collect::<Vec<_>>();
+    // 3 batches + 1 retry of the failed key
+    assert_eq!(bodies.len(), 4);
+    let n_keys = |body: &str| body.matches("<Key>").count();
+    let mut sizes = bodies.iter().map(|b| n_keys(b)).collect::<Vec<_>>();
+    sizes.sort_unstable();
+    assert_eq!(sizes, vec![1, 500, 1000, 1000]);
+    assert!(bodies
+        .iter()
+        .any(|b| b.contains("<Key>k1500</Key>") && n_keys(b) == 1));
+    // Unconditional delete
+    assert!(!bodies[0].contains("<ETag>"));
+
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.len(), 3);
+    assert_eq!(reports.iter().map(|r| r.size).sum::<usize>(), 2500);
+}
+
+#[tokio::test]
+async fn test_delete_keys_conditional_on_etag() {
+    let (s3, requests) = fake_s3(|_, _, _, _| (200, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Error><Key>b</Key><Code>PreconditionFailed</Code><Message>m</Message></Error></DeleteResult>".to_string())).await;
+    let algo = S3Algo::with_config(s3, fast_config());
+    let listed = listed_objects(&["a", "b"]);
+    let err = algo
+        .delete_keys("bucket".into(), &listed.objects, |_| async {})
+        .await
+        .unwrap_err();
+    match err {
+        Error::DeleteObjectsPartial { errors, class } => {
+            assert_eq!(class, ErrorClass::Permanent);
+            assert_eq!(errors[0].key.as_deref(), Some("b"));
+            assert_eq!(errors[0].code.as_deref(), Some("PreconditionFailed"));
+        }
+        e => panic!("Unexpected error {}", e),
+    }
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body = &requests[0].2;
+    assert!(
+        body.contains("<Key>a</Key><ETag>&quot;etag-a&quot;</ETag>")
+            || body.contains("<Key>a</Key><ETag>\"etag-a\"</ETag>"),
+        "{}",
+        body
+    );
+}
+
 /// Minimal fake S3 HTTP server. `handler(method, path_and_query, body, n)` returns
 /// (status, body), where `n` is the number of the request (starting at 0).
 async fn fake_s3<H>(handler: H) -> (Client, Requests)

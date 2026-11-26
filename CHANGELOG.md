@@ -4,6 +4,9 @@
 
 ### Added
 - `ListObjects::copy_all`, `move_all` and `move_to_prefix`.
+- Two-phase move: `ListObjects::collect` (→ `ListedObjects`), `S3Algo::copy_objects` (copies
+  exactly a listed snapshot, conditional on ETags) and `S3Algo::delete_keys` (optionally
+  conditional on ETags, via `DeleteKey`). `CopiedObject` is now public.
 - Proper handling of S3 throttling (`SlowDown`): long backoff, during which all requests of the
   `S3Algo` pause.
 - Jitter on retry backoffs.

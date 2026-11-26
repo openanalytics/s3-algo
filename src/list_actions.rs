@@ -214,40 +214,20 @@ where
                     .unwrap_or_default() // unwrap or empty Vec
                     .iter()
                     .filter_map(|obj| {
-                        obj.key.as_ref().map(|key| {
-                            ObjectIdentifier::builder()
-                                .set_key(Some(key.clone()))
-                                .set_version_id(None)
-                                .build()
-                                .unwrap() // unwrap: shouldn't fail building as the key comes
-                                          // directly from S3
-                        })
+                        obj.key
+                            .as_ref()
+                            .map(|key| DeleteKey::from(key.as_str()).into_identifier())
                     })
                     .collect::<Vec<_>>();
                 let n_objects = objects.len();
-                // Objects not yet deleted; shrinks if S3 reports errors for only some keys
-                let remaining = Arc::new(std::sync::Mutex::new(objects));
 
                 async move {
                     list_progress(n_objects).await;
                     if n_objects == 0 {
                         return Ok(());
                     }
-                    let (report, _) = s3_request(
-                        move || {
-                            let (s3, bucket, remaining) =
-                                (s3.clone(), bucket.clone(), remaining.clone());
-                            let objects = remaining.lock().unwrap().clone();
-                            let n = objects.len();
-                            async move { Ok((delete_objects(s3, bucket, objects, remaining), n)) }
-                        },
-                        move |_, _| n_objects,
-                        algorithm,
-                        timeout.clone(),
-                        throttle,
-                    )
-                    .await?;
-                    timeout.lock().await.update(&report);
+                    let report =
+                        delete_batch(s3, bucket, objects, algorithm, timeout, throttle).await?;
                     delete_progress(report).await;
                     Ok(())
                 }
@@ -327,6 +307,13 @@ where
     /// Like [`copy_all`](Self::copy_all), but deletes each source object once it has been
     /// successfully copied. `progress` is called after each object is both copied and deleted,
     /// with the `RequestReport` of the copy request.
+    ///
+    /// Listing, copying and deleting are interleaved: each source object is deleted right after
+    /// its own copy. If the operation fails or is interrupted, the objects are split between
+    /// source and destination; objects that appear under the prefix while the move is running
+    /// may or may not be moved. For a move that touches only an exact snapshot and deletes
+    /// nothing until everything has been copied, use [`ListObjects::collect`],
+    /// [`S3Algo::copy_objects`] and [`S3Algo::delete_keys`].
     pub async fn move_all<F, P, Fut, R>(
         self,
         dest_bucket: Option<String>,
@@ -400,7 +387,8 @@ where
     }
 
     /// Move all listed objects by substituting their common prefix (the prefix given to
-    /// [`S3Algo::list_prefix`]) with `new_prefix`.
+    /// [`S3Algo::list_prefix`]) with `new_prefix`. See [`move_all`](Self::move_all) for the
+    /// semantics on failure, and for the two-phase alternative.
     pub async fn move_to_prefix<P, Fut, R>(
         self,
         dest_bucket: Option<String>,
@@ -425,6 +413,26 @@ where
             .await
     }
 
+    /// Collect the complete listing into memory, draining all pages.
+    ///
+    /// Together with [`S3Algo::copy_objects`] and [`S3Algo::delete_keys`], this allows operating
+    /// on an exact snapshot of the listed objects: objects added under the prefix after the
+    /// listing are not touched.
+    pub async fn collect(self) -> Result<ListedObjects, Error> {
+        let ListObjects {
+            bucket,
+            prefix,
+            stream,
+            ..
+        } = self;
+        let objects = listed_objects(stream).try_collect().await?;
+        Ok(ListedObjects {
+            bucket,
+            prefix,
+            objects,
+        })
+    }
+
     /// Copies all listed objects with up to `copy_parallelization` concurrent requests, yielding
     /// one `CopiedObject` per successful copy (in order of completion). Shared by `copy_all` and
     /// `move_all`.
@@ -446,74 +454,264 @@ where
             stream,
             prefix: _,
         } = self;
-        let timeout_state = Arc::new(Mutex::new(TimeoutState::new(
-            config.algorithm.clone(),
-            config.put_requests.clone(),
-        )));
-        let algorithm = config.algorithm.clone();
-        let timeout_state2 = timeout_state.clone();
         let dest_bucket = dest_bucket.unwrap_or_else(|| bucket.clone());
-
-        stream
-            .try_filter_map(|response| ok(response.contents))
-            .map_ok(|x| stream::iter(x).map(Ok))
-            .try_flatten()
-            .try_filter_map(|obj| {
-                let Object { key, size, .. } = obj;
-                ok(key.map(|key| (key, size.unwrap_or(0).max(0) as usize)))
-            })
-            .map_ok(move |(src_key, size)| {
-                let copy_source = format!("{}/{}", bucket, encode_copy_source_key(&src_key));
-                let dest_key = mapping(&src_key);
-                let (s3, dest_bucket, default) =
-                    (s3.clone(), dest_bucket.clone(), default_request.clone());
-                let (algorithm, throttle) = (algorithm.clone(), throttle.clone());
-                let dest_key2 = dest_key.clone();
-                s3_request(
-                    move || {
-                        let request = default(&s3)
-                            .copy_source(&copy_source)
-                            .bucket(&dest_bucket)
-                            .key(&dest_key2)
-                            .customize()
-                            .config_override(no_sdk_retries());
-                        async move {
-                            Ok((
-                                async move { request.send().await.map(drop).map_err(Error::from) },
-                                size,
-                            ))
-                        }
-                    },
-                    |_, size| size,
-                    algorithm,
-                    timeout_state.clone(),
-                    throttle,
-                )
-                .map_ok(move |(report, ())| CopiedObject {
-                    report,
-                    src_key,
-                    dest_key,
-                })
-                .boxed()
-            })
-            .try_buffer_unordered(config.copy_parallelization)
-            .zip(stream::iter(0..))
-            .map(|(result, i)| result.map(|copied| (i, copied)))
-            .and_then(move |(i, mut copied)| {
-                let timeout_state = timeout_state2.clone();
-                async move {
-                    copied.report.seq = i;
-                    timeout_state.lock().await.update(&copied.report);
-                    Ok(copied)
-                }
-            })
+        let objects = listed_objects(stream).map_ok(move |obj| {
+            let dest_key = mapping(&obj.key);
+            (obj, dest_key)
+        });
+        copy_stream(
+            CopyContext {
+                s3,
+                config,
+                throttle,
+                src_bucket: bucket,
+                dest_bucket,
+                if_match: false,
+            },
+            objects,
+            default_request,
+        )
     }
 }
 
-struct CopiedObject {
-    report: RequestReport,
-    src_key: String,
-    dest_key: String,
+/// One object of a [`ListedObjects`] snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedObject {
+    pub key: String,
+    /// Size in bytes.
+    pub size: u64,
+    pub e_tag: Option<String>,
+    pub storage_class: Option<ObjectStorageClass>,
+}
+
+impl ListedObject {
+    fn from_object(obj: Object) -> Option<Self> {
+        Some(ListedObject {
+            key: obj.key?,
+            size: obj.size.unwrap_or(0).max(0) as u64,
+            e_tag: obj.e_tag,
+            storage_class: obj.storage_class,
+        })
+    }
+}
+
+/// A complete, in-memory listing of the objects under a prefix. See [`ListObjects::collect`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedObjects {
+    pub bucket: String,
+    /// The prefix that was listed. Empty string if the whole bucket was listed.
+    pub prefix: String,
+    pub objects: Vec<ListedObject>,
+}
+
+impl ListedObjects {
+    /// Total size of all objects, in bytes.
+    pub fn total_size(&self) -> u64 {
+        self.objects.iter().map(|o| o.size).sum()
+    }
+}
+
+/// A successfully copied object.
+#[derive(Debug, Clone)]
+pub struct CopiedObject {
+    pub src_key: String,
+    pub dest_key: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// ETag of the source object, as listed.
+    pub src_e_tag: Option<String>,
+    /// Report of the copy request. `RequestReport::size` is the size of the object in bytes.
+    pub report: RequestReport,
+}
+
+/// A key to delete with [`S3Algo::delete_keys`], optionally conditional on its ETag.
+///
+/// Converting from a `String`/`&str` gives an unconditional delete. Converting from a
+/// [`CopiedObject`] (its source key) or a [`ListedObject`] includes the ETag, so that S3 refuses
+/// to delete the object if it has been overwritten since it was listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteKey {
+    pub key: String,
+    pub e_tag: Option<String>,
+}
+
+impl DeleteKey {
+    fn into_identifier(self) -> ObjectIdentifier {
+        ObjectIdentifier::builder()
+            .key(self.key)
+            .set_e_tag(self.e_tag)
+            .build()
+            .expect("key is set")
+    }
+}
+
+impl From<String> for DeleteKey {
+    fn from(key: String) -> Self {
+        DeleteKey { key, e_tag: None }
+    }
+}
+impl From<&str> for DeleteKey {
+    fn from(key: &str) -> Self {
+        DeleteKey::from(key.to_owned())
+    }
+}
+impl From<&CopiedObject> for DeleteKey {
+    fn from(copied: &CopiedObject) -> Self {
+        DeleteKey {
+            key: copied.src_key.clone(),
+            e_tag: copied.src_e_tag.clone(),
+        }
+    }
+}
+impl From<CopiedObject> for DeleteKey {
+    fn from(copied: CopiedObject) -> Self {
+        DeleteKey {
+            key: copied.src_key,
+            e_tag: copied.src_e_tag,
+        }
+    }
+}
+impl From<&ListedObject> for DeleteKey {
+    fn from(obj: &ListedObject) -> Self {
+        DeleteKey {
+            key: obj.key.clone(),
+            e_tag: obj.e_tag.clone(),
+        }
+    }
+}
+
+fn listed_objects<S>(stream: S) -> impl Stream<Item = Result<ListedObject, Error>> + Send
+where
+    S: Stream<Item = Result<ListObjectsV2Output, Error>> + Send,
+{
+    stream
+        .try_filter_map(|response| ok(response.contents))
+        .map_ok(|x| stream::iter(x).map(Ok))
+        .try_flatten()
+        .try_filter_map(|obj| ok(ListedObject::from_object(obj)))
+}
+
+struct CopyContext {
+    s3: Client,
+    config: Config,
+    throttle: Arc<Throttle>,
+    src_bucket: String,
+    dest_bucket: String,
+    /// Send `x-amz-copy-source-if-match` with the listed ETag, so that only the listed version
+    /// of each object is copied.
+    if_match: bool,
+}
+
+/// Copy each `(object, dest_key)` with up to `copy_parallelization` concurrent requests, yielding
+/// one `CopiedObject` per successful copy (in order of completion).
+fn copy_stream<St, R>(
+    ctx: CopyContext,
+    objects: St,
+    default_request: R,
+) -> impl Stream<Item = Result<CopiedObject, Error>> + Send
+where
+    St: Stream<Item = Result<(ListedObject, String), Error>> + Send,
+    R: Fn(&Client) -> CopyObjectFluentBuilder + Clone + Unpin + Sync + Send + 'static,
+{
+    let CopyContext {
+        s3,
+        config,
+        throttle,
+        src_bucket,
+        dest_bucket,
+        if_match,
+    } = ctx;
+    let timeout_state = Arc::new(Mutex::new(TimeoutState::new(
+        config.algorithm.clone(),
+        config.put_requests.clone(),
+    )));
+    let algorithm = config.algorithm.clone();
+    let timeout_state2 = timeout_state.clone();
+
+    objects
+        .map_ok(move |(obj, dest_key)| {
+            let ListedObject {
+                key: src_key,
+                size,
+                e_tag,
+                ..
+            } = obj;
+            let copy_source = format!("{}/{}", src_bucket, encode_copy_source_key(&src_key));
+            let if_match = if if_match { e_tag.clone() } else { None };
+            let (s3, dest_bucket, default) =
+                (s3.clone(), dest_bucket.clone(), default_request.clone());
+            let (algorithm, throttle) = (algorithm.clone(), throttle.clone());
+            let dest_key2 = dest_key.clone();
+            s3_request(
+                move || {
+                    let request = default(&s3)
+                        .copy_source(&copy_source)
+                        .set_copy_source_if_match(if_match.clone())
+                        .bucket(&dest_bucket)
+                        .key(&dest_key2)
+                        .customize()
+                        .config_override(no_sdk_retries());
+                    async move {
+                        Ok((
+                            async move { request.send().await.map(drop).map_err(Error::from) },
+                            size as usize,
+                        ))
+                    }
+                },
+                |_, size| size,
+                algorithm,
+                timeout_state.clone(),
+                throttle,
+            )
+            .map_ok(move |(report, ())| CopiedObject {
+                src_key,
+                dest_key,
+                size,
+                src_e_tag: e_tag,
+                report,
+            })
+            .boxed()
+        })
+        .try_buffer_unordered(config.copy_parallelization)
+        .zip(stream::iter(0..))
+        .map(|(result, i)| result.map(|copied| (i, copied)))
+        .and_then(move |(i, mut copied)| {
+            let timeout_state = timeout_state2.clone();
+            async move {
+                copied.report.seq = i;
+                timeout_state.lock().await.update(&copied.report);
+                Ok(copied)
+            }
+        })
+}
+
+/// Delete `objects` (at most 1000) with one DeleteObjects request, retrying keys that fail.
+async fn delete_batch(
+    s3: Client,
+    bucket: String,
+    objects: Vec<ObjectIdentifier>,
+    algorithm: AlgorithmConfig,
+    timeout: Arc<Mutex<TimeoutState>>,
+    throttle: Arc<Throttle>,
+) -> Result<RequestReport, Error> {
+    let n_objects = objects.len();
+    // Objects not yet deleted; shrinks if S3 reports errors for only some keys
+    let remaining = Arc::new(std::sync::Mutex::new(objects));
+    let (report, ()) = s3_request(
+        move || {
+            let (s3, bucket, remaining) = (s3.clone(), bucket.clone(), remaining.clone());
+            let objects = remaining.lock().unwrap().clone();
+            let n = objects.len();
+            async move { Ok((delete_objects(s3, bucket, objects, remaining), n)) }
+        },
+        move |_, _| n_objects,
+        algorithm,
+        timeout.clone(),
+        throttle,
+    )
+    .await?;
+    timeout.lock().await.update(&report);
+    Ok(report)
 }
 
 /// The `x-amz-copy-source` header must be URL-encoded. Keep `/` so that key "directories" are
@@ -605,6 +803,16 @@ impl S3Algo {
         bucket: String,
         prefix: Option<String>,
     ) -> ListObjects<impl Stream<Item = Result<ListObjectsV2Output, Error>> + Sized + Send> {
+        self.list_prefix_paged(bucket, prefix, None)
+    }
+
+    /// `list_prefix` with a custom page size (used by tests to force pagination).
+    pub(crate) fn list_prefix_paged(
+        &self,
+        bucket: String,
+        prefix: Option<String>,
+        max_keys: Option<i32>,
+    ) -> ListObjects<impl Stream<Item = Result<ListObjectsV2Output, Error>> + Sized + Send> {
         // TODO: Reintroduce retry and timeout
 
         let stream = self
@@ -612,6 +820,7 @@ impl S3Algo {
             .list_objects_v2()
             .bucket(bucket.clone())
             .set_prefix(prefix.clone())
+            .set_max_keys(max_keys)
             .into_paginator()
             .send();
         let stream = PaginationStreamExt::into_stream_03x(stream)
@@ -626,6 +835,173 @@ impl S3Algo {
             bucket,
             prefix: prefix.unwrap_or_default(),
         }
+    }
+
+    /// Copy exactly the objects of `src` (server-side, with `CopyObject`) to the location given
+    /// by `dest_bucket` (`None`: same bucket as `src`) and `mapping` (source key → destination
+    /// key). Concurrency, adaptive timeouts and retries work as in [`ListObjects::copy_all`].
+    ///
+    /// Together with [`ListObjects::collect`] and [`S3Algo::delete_keys`], this gives a
+    /// two-phase move that only ever touches the listed objects, and never deletes a source
+    /// object before *all* objects have been copied:
+    ///
+    /// ```no_run
+    /// # use s3_algo::*;
+    /// # async fn example(algo: S3Algo) -> Result<(), Error> {
+    /// let listed = algo
+    ///     .list_prefix("bucket".into(), Some("staging/".into()))
+    ///     .collect()
+    ///     .await?;
+    /// let copied = algo
+    ///     .copy_objects(
+    ///         &listed,
+    ///         None,
+    ///         |key| key.replacen("staging/", "final/", 1),
+    ///         |_copied| async {},
+    ///         |client| client.copy_object(),
+    ///     )
+    ///     .await?;
+    /// algo.delete_keys("bucket".into(), &copied, |_report| async {})
+    ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Each copy is conditional on the listed ETag (`x-amz-copy-source-if-match`), so an object
+    /// that is overwritten after listing makes the copy fail rather than copying a different
+    /// version.
+    ///
+    /// Objects whose destination is the object itself (same bucket and key) are skipped and not
+    /// part of the result.
+    ///
+    /// Returns the copied objects in order of completion. `progress` is called after each
+    /// successful copy. On the first error, no new copies are started, but copies already in
+    /// flight are completed (and reported to `progress`) before the error is returned - so
+    /// `progress` sees every object that may exist at the destination, e.g. for a rollback.
+    ///
+    /// `default_request`: constructs the default request - the fields `copy_source`,
+    /// `copy_source_if_match`, `bucket` and `key` are overwritten.
+    ///
+    /// Objects in archive storage classes (e.g. `GLACIER`) can't be copied without restoring
+    /// them first; they make the operation fail. `CopyObject` only supports objects up to 5 GB.
+    pub async fn copy_objects<F, P, Fut, R>(
+        &self,
+        src: &ListedObjects,
+        dest_bucket: Option<String>,
+        mapping: F,
+        progress: P,
+        default_request: R,
+    ) -> Result<Vec<CopiedObject>, Error>
+    where
+        F: Fn(&str) -> String,
+        P: Fn(CopiedObject) -> Fut,
+        Fut: Future<Output = ()>,
+        R: Fn(&Client) -> CopyObjectFluentBuilder + Clone + Unpin + Sync + Send + 'static,
+    {
+        let dest_bucket = dest_bucket.unwrap_or_else(|| src.bucket.clone());
+        let same_bucket = dest_bucket == src.bucket;
+        let objects = src
+            .objects
+            .iter()
+            .filter_map(|obj| {
+                let dest_key = mapping(&obj.key);
+                (!same_bucket || dest_key != obj.key).then(|| Ok((obj.clone(), dest_key)))
+            })
+            .collect::<Vec<_>>();
+
+        // Stop feeding new objects once an error has been seen
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed2 = failed.clone();
+        let objects = stream::iter(objects)
+            .take_while(move |_| future::ready(!failed2.load(std::sync::atomic::Ordering::SeqCst)));
+        let mut results = copy_stream(
+            CopyContext {
+                s3: self.s3.clone(),
+                config: self.config.clone(),
+                throttle: self.throttle.clone(),
+                src_bucket: src.bucket.clone(),
+                dest_bucket,
+                if_match: true,
+            },
+            objects,
+            default_request,
+        )
+        .boxed();
+
+        let mut copied = Vec::new();
+        let mut first_error = None;
+        while let Some(result) = results.next().await {
+            match result {
+                Ok(obj) => {
+                    progress(obj.clone()).await;
+                    copied.push(obj);
+                }
+                Err(e) => {
+                    failed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(copied),
+        }
+    }
+
+    /// Delete exactly the given keys from `bucket`, with DeleteObjects requests of up to 1000
+    /// keys each, and up to `config.delete_parallelization` requests in flight. Keys that S3
+    /// reports as failed (e.g. `SlowDown`) are retried; keys that can't be deleted result in an
+    /// `Error::DeleteObjectsPartial`. Duplicate keys are deleted once.
+    ///
+    /// `keys` can be plain keys (`String`/`&str`), or [`CopiedObject`]s / [`ListedObject`]s, in
+    /// which case the delete is conditional on the listed ETag: S3 refuses to delete an object
+    /// that was overwritten since it was listed, and the result is a
+    /// `DeleteObjectsPartial` error (code `PreconditionFailed`). Note that S3-compatible stores
+    /// (e.g. MinIO) may ignore the ETag condition.
+    ///
+    /// `progress` is called after each DeleteObjects request, with `RequestReport::size` being
+    /// the number of keys in that request.
+    pub async fn delete_keys<I, K, P, Fut>(
+        &self,
+        bucket: String,
+        keys: I,
+        progress: P,
+    ) -> Result<(), Error>
+    where
+        I: IntoIterator<Item = K>,
+        K: Into<DeleteKey>,
+        P: Fn(RequestReport) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let mut seen = std::collections::HashSet::new();
+        let objects = keys
+            .into_iter()
+            .map(Into::into)
+            .filter(|k: &DeleteKey| seen.insert(k.key.clone()))
+            .map(DeleteKey::into_identifier)
+            .collect::<Vec<_>>();
+        let timeout = Arc::new(Mutex::new(TimeoutState::new(
+            self.config.algorithm.clone(),
+            self.config.delete_requests.clone(),
+        )));
+        let batches = objects
+            .chunks(1000)
+            .map(<[_]>::to_vec)
+            .map(|batch| {
+                delete_batch(
+                    self.s3.clone(),
+                    bucket.clone(),
+                    batch,
+                    self.config.algorithm.clone(),
+                    timeout.clone(),
+                    self.throttle.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        stream::iter(batches)
+            .buffer_unordered(self.config.delete_parallelization)
+            .try_for_each(|report| progress(report).map(Ok))
+            .await
     }
 }
 
