@@ -313,7 +313,7 @@ where
     /// source and destination; objects that appear under the prefix while the move is running
     /// may or may not be moved. For a move that touches only an exact snapshot and deletes
     /// nothing until everything has been copied, use [`ListObjects::collect`],
-    /// [`S3Algo::copy_objects`] and [`S3Algo::delete_keys`].
+    /// [`S3Algo::copy_listed`] and [`S3Algo::delete_keys`].
     pub async fn move_all<F, P, Fut, R>(
         self,
         dest_bucket: Option<String>,
@@ -415,7 +415,7 @@ where
 
     /// Collect the complete listing into memory, draining all pages.
     ///
-    /// Together with [`S3Algo::copy_objects`] and [`S3Algo::delete_keys`], this allows operating
+    /// Together with [`S3Algo::copy_listed`] and [`S3Algo::delete_keys`], this allows operating
     /// on an exact snapshot of the listed objects: objects added under the prefix after the
     /// listing are not touched.
     pub async fn collect(self) -> Result<ListedObjects, Error> {
@@ -853,7 +853,7 @@ impl S3Algo {
     ///     .collect()
     ///     .await?;
     /// let copied = algo
-    ///     .copy_objects(
+    ///     .copy_listed(
     ///         &listed,
     ///         None,
     ///         |key| key.replacen("staging/", "final/", 1),
@@ -884,7 +884,7 @@ impl S3Algo {
     ///
     /// Objects in archive storage classes (e.g. `GLACIER`) can't be copied without restoring
     /// them first; they make the operation fail. `CopyObject` only supports objects up to 5 GB.
-    pub async fn copy_objects<F, P, Fut, R>(
+    pub async fn copy_listed<F, P, Fut, R>(
         &self,
         src: &ListedObjects,
         dest_bucket: Option<String>,

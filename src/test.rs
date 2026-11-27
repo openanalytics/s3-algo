@@ -358,7 +358,7 @@ async fn test_two_phase_move() {
     let dest_prefix = format!("test_two_phase_move/{}", rand_string(8));
     let dest_prefix2 = dest_prefix.clone();
     let copied = algo
-        .copy_objects(
+        .copy_listed(
             &listed,
             Some("test-bucket2".into()),
             move |key| format!("{}/{}", dest_prefix2, key),
@@ -437,11 +437,11 @@ async fn test_two_phase_move() {
 
 /// An object overwritten after listing is not copied (the copy is conditional on the ETag).
 #[tokio::test]
-async fn test_copy_objects_requires_listed_version() {
+async fn test_copy_listed_requires_listed_version() {
     let s3 = testing_sdk_client().await;
     let algo = S3Algo::new(s3.clone());
     let prefix = format!(
-        "test_copy_objects_requires_listed_version/{}",
+        "test_copy_listed_requires_listed_version/{}",
         rand_string(8)
     );
     for key in ["a", "b"] {
@@ -469,7 +469,7 @@ async fn test_copy_objects_requires_listed_version() {
     let progressed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let progressed2 = progressed.clone();
     let err = algo
-        .copy_objects(
+        .copy_listed(
             &listed,
             Some("test-bucket2".into()),
             |key| key.to_owned(),
@@ -523,7 +523,7 @@ async fn test_identity_mapping_and_empty_input_make_no_requests() {
     fn verify_send<T: Send>(t: T) -> T {
         t
     }
-    let copied = verify_send(algo.copy_objects(
+    let copied = verify_send(algo.copy_listed(
         &listed,
         None,
         |key| key.to_owned(),
@@ -540,7 +540,7 @@ async fn test_identity_mapping_and_empty_input_make_no_requests() {
 }
 
 #[tokio::test]
-async fn test_copy_objects_stops_on_first_error() {
+async fn test_copy_listed_stops_on_first_error() {
     let handler = |method: &str, path: &str, _: &str, _| {
         assert_eq!(method, "PUT");
         if path.split('?').next().unwrap().ends_with("/bad") {
@@ -560,7 +560,7 @@ async fn test_copy_objects_stops_on_first_error() {
     let n_progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let n_progress2 = n_progress.clone();
     let err = algo
-        .copy_objects(
+        .copy_listed(
             &listed_objects(&["bad", "a", "b"]),
             Some("dest".into()),
             |key| key.to_owned(),
@@ -581,7 +581,7 @@ async fn test_copy_objects_stops_on_first_error() {
     let algo = S3Algo::with_config(s3, fast_config());
     let progressed = Arc::new(std::sync::Mutex::new(Vec::new()));
     let progressed2 = progressed.clone();
-    algo.copy_objects(
+    algo.copy_listed(
         &listed_objects(&["a", "bad", "b"]),
         Some("dest".into()),
         |key| key.to_owned(),
