@@ -75,6 +75,21 @@ pub enum Error {
         class: ErrorClass,
     },
 
+    /// The size of an object differs from its listed size, i.e. it changed since it was listed.
+    #[snafu(display(
+        "s3://{}/{}: listed with {} bytes, but GetObject returned {:?} bytes",
+        bucket,
+        key,
+        expected,
+        actual
+    ))]
+    SizeMismatch {
+        bucket: String,
+        key: String,
+        expected: u64,
+        actual: Option<i64>,
+    },
+
     #[snafu(display("Downloading objects: missing key or size property"))]
     MissingKeyOrSize,
     #[snafu(display("Downloading objects: missing content_length property"))]

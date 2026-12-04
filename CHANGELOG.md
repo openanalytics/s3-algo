@@ -7,6 +7,9 @@
 - Two-phase move: `ListObjects::collect` (→ `ListedObjects`), `S3Algo::copy_listed` (copies
   exactly a listed snapshot, conditional on ETags) and `S3Algo::delete_keys` (optionally
   conditional on ETags, via `DeleteKey`). `CopiedObject` is now public.
+- `S3Algo::stream_copy_listed`: like `copy_listed`, but GETs with a source `S3Algo` and streams
+  each body into a PUT with the destination, for when no single identity can read the source and
+  write the destination. `Error::SizeMismatch`.
 - Proper handling of S3 throttling (`SlowDown`): long backoff, during which all requests of the
   `S3Algo` pause.
 - Jitter on retry backoffs.

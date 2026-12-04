@@ -536,6 +536,17 @@ async fn test_identity_mapping_and_empty_input_make_no_requests() {
     verify_send(algo.delete_keys("bucket".into(), &copied, |_| async {}))
         .await
         .unwrap();
+    let copied = verify_send(algo.stream_copy_listed(
+        &algo,
+        &listed,
+        "bucket".into(),
+        |key| key.to_owned(),
+        |_| async {},
+        |client| client.put_object(),
+    ))
+    .await
+    .unwrap();
+    assert!(copied.is_empty());
     assert!(requests.lock().unwrap().is_empty());
 }
 
@@ -594,6 +605,304 @@ async fn test_copy_listed_stops_on_first_error() {
     .await
     .unwrap_err();
     assert_eq!(requests.lock().unwrap().len(), 3);
+    let mut progressed = progressed.lock().unwrap().clone();
+    progressed.sort();
+    assert_eq!(progressed, vec!["a", "b"]);
+}
+
+#[tokio::test]
+async fn test_stream_copy_listed() {
+    const N_FILES: usize = 20;
+    // Separate clients for source and destination
+    let src = S3Algo::new(testing_sdk_client().await);
+    let dest = S3Algo::new(testing_sdk_client().await);
+    let s3 = testing_sdk_client().await;
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("s3-testing")
+        .tempdir()
+        .unwrap();
+    let prefix = upload_test_files(src.clone(), tmp_dir.path(), N_FILES)
+        .await
+        .unwrap();
+    let prefix = prefix.to_str().unwrap().to_owned();
+    upload_special_files(&src, &prefix).await;
+    s3.put_object()
+        .bucket("test-bucket")
+        .key(format!("{}/with-metadata.json", prefix))
+        .body(b"{\"a\": 1}".to_vec().into())
+        .content_type("application/json")
+        .cache_control("max-age=60")
+        .content_disposition("attachment")
+        .metadata("origin", "test")
+        .metadata("other", "value")
+        .send()
+        .await
+        .unwrap();
+    let n_total = N_FILES + SPECIAL_KEYS.len() + 1;
+
+    let listed = src
+        .list_prefix("test-bucket".into(), Some(prefix.clone()))
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(listed.objects.len(), n_total);
+
+    let progressed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progressed2 = progressed.clone();
+    let dest_prefix = format!("test_stream_copy_listed/{}", rand_string(8));
+    let mapping = {
+        let (prefix, dest_prefix) = (prefix.clone(), dest_prefix.clone());
+        move |key: &str| key.replacen(&prefix, &dest_prefix, 1)
+    };
+    let copied = dest
+        .stream_copy_listed(
+            &src,
+            &listed,
+            "test-bucket2".into(),
+            mapping.clone(),
+            move |copied| {
+                progressed2.lock().unwrap().push(copied.src_key);
+                async {}
+            },
+            |client| client.put_object(),
+        )
+        .await
+        .unwrap();
+
+    let mut listed_keys = listed
+        .objects
+        .iter()
+        .map(|o| o.key.clone())
+        .collect::<Vec<_>>();
+    listed_keys.sort();
+    let mut copied_keys = copied.iter().map(|c| c.src_key.clone()).collect::<Vec<_>>();
+    copied_keys.sort();
+    assert_eq!(copied_keys, listed_keys);
+    let mut progressed = progressed.lock().unwrap().clone();
+    progressed.sort();
+    assert_eq!(progressed, listed_keys);
+    let mut seqs = copied.iter().map(|c| c.report.seq).collect::<Vec<_>>();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (0..n_total).collect::<Vec<_>>());
+
+    for c in &copied {
+        let listed = listed.objects.iter().find(|o| o.key == c.src_key).unwrap();
+        assert_eq!(c.dest_key, mapping(&c.src_key));
+        assert_eq!(c.size, listed.size);
+        assert_eq!(c.report.size as u64, listed.size);
+        assert_eq!(c.src_e_tag, listed.e_tag);
+        assert_eq!(
+            get_object_contents(&s3, "test-bucket2", &c.dest_key)
+                .await
+                .unwrap(),
+            get_object_contents(&s3, "test-bucket", &c.src_key)
+                .await
+                .unwrap()
+        );
+        let head =
+            |bucket: &'static str, key: String| s3.head_object().bucket(bucket).key(key).send();
+        let (s, d) = (
+            head("test-bucket", c.src_key.clone()).await.unwrap(),
+            head("test-bucket2", c.dest_key.clone()).await.unwrap(),
+        );
+        assert_eq!(d.content_length, s.content_length);
+        assert_eq!(d.content_type, s.content_type);
+        assert_eq!(d.cache_control, s.cache_control);
+        assert_eq!(d.content_disposition, s.content_disposition);
+        assert_eq!(d.metadata, s.metadata);
+        if c.src_key.ends_with("with-metadata.json") {
+            assert_eq!(d.content_type.as_deref(), Some("application/json"));
+            assert_eq!(d.cache_control.as_deref(), Some("max-age=60"));
+            let metadata = d.metadata.unwrap();
+            assert_eq!(metadata.get("origin").map(String::as_str), Some("test"));
+            assert_eq!(metadata.get("other").map(String::as_str), Some("value"));
+        }
+    }
+
+    for (bucket, prefix) in [("test-bucket", prefix), ("test-bucket2", dest_prefix)] {
+        src.list_prefix(bucket.into(), Some(prefix))
+            .delete_all(|_| async {}, |_| async {})
+            .await
+            .unwrap();
+    }
+}
+
+/// An object overwritten after listing is not copied (the GET is conditional on the ETag).
+#[tokio::test]
+async fn test_stream_copy_listed_requires_listed_version() {
+    let s3 = testing_sdk_client().await;
+    let src = S3Algo::new(s3.clone());
+    let dest = S3Algo::new(testing_sdk_client().await);
+    let prefix = format!(
+        "test_stream_copy_listed_requires_listed_version/{}",
+        rand_string(8)
+    );
+    for key in ["a", "b"] {
+        s3.put_object()
+            .bucket("test-bucket")
+            .key(format!("{}/{}", prefix, key))
+            .body(b"original".to_vec().into())
+            .send()
+            .await
+            .unwrap();
+    }
+    let listed = src
+        .list_prefix("test-bucket".into(), Some(prefix.clone()))
+        .collect()
+        .await
+        .unwrap();
+    s3.put_object()
+        .bucket("test-bucket")
+        .key(format!("{}/b", prefix))
+        .body(b"modified".to_vec().into())
+        .send()
+        .await
+        .unwrap();
+
+    let progressed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progressed2 = progressed.clone();
+    let err = dest
+        .stream_copy_listed(
+            &src,
+            &listed,
+            "test-bucket2".into(),
+            |key| key.to_owned(),
+            move |copied| {
+                progressed2.lock().unwrap().push(copied.src_key);
+                async {}
+            },
+            |client| client.put_object(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), ErrorClass::Permanent, "{}", err);
+    assert_eq!(*progressed.lock().unwrap(), vec![format!("{}/a", prefix)]);
+    get_object_contents(&s3, "test-bucket2", &format!("{}/b", prefix))
+        .await
+        .unwrap_err();
+
+    for bucket in ["test-bucket", "test-bucket2"] {
+        src.list_prefix(bucket.into(), Some(prefix.clone()))
+            .delete_all(|_| async {}, |_| async {})
+            .await
+            .unwrap();
+    }
+}
+
+/// A failed PUT is retried by redoing the GET, as the streamed body can't be replayed.
+#[tokio::test]
+async fn test_stream_copy_retry_redoes_get() {
+    let (src_s3, src_requests) = fake_s3(|method, path, _, _| {
+        assert_eq!(method, "GET");
+        assert!(path.starts_with("/bucket/a"), "{}", path);
+        (200, "x".to_string())
+    })
+    .await;
+    let (dest_s3, dest_requests) = fake_s3(|method, path, _, n| {
+        assert_eq!(method, "PUT");
+        assert!(path.starts_with("/dest/a"), "{}", path);
+        if n == 0 {
+            (500, s3_error("InternalError"))
+        } else {
+            (200, String::new())
+        }
+    })
+    .await;
+    let src = S3Algo::with_config(src_s3, fast_config());
+    let dest = S3Algo::with_config(dest_s3, fast_config());
+    let copied = dest
+        .stream_copy_listed(
+            &src,
+            &listed_objects(&["a"]),
+            "dest".into(),
+            |key| key.to_owned(),
+            |_| async {},
+            |client| client.put_object(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied[0].report.attempts, 2);
+    assert_eq!(src_requests.lock().unwrap().len(), 2);
+    let dest_requests = dest_requests.lock().unwrap();
+    assert_eq!(dest_requests.len(), 2);
+    // The body is `aws-chunked` encoded, with a trailing checksum
+    assert!(
+        dest_requests
+            .iter()
+            .all(|(_, _, body)| body.contains("\r\nx\r\n")),
+        "{:?}",
+        dest_requests
+    );
+}
+
+#[tokio::test]
+async fn test_stream_copy_listed_stops_on_first_error() {
+    let get = |method: &str, path: &str, _: &str, _| {
+        assert_eq!(method, "GET");
+        if path.split('?').next().unwrap().ends_with("/bad") {
+            (403, s3_error("AccessDenied"))
+        } else {
+            (200, "x".to_string())
+        }
+    };
+    let put = |method: &str, _: &str, _: &str, _| {
+        assert_eq!(method, "PUT");
+        (200, String::new())
+    };
+
+    // Sequential: nothing after the failing object is copied
+    let (src_s3, src_requests) = fake_s3(get).await;
+    let (dest_s3, dest_requests) = fake_s3(put).await;
+    let src = S3Algo::with_config(src_s3, fast_config());
+    let config = Config {
+        copy_parallelization: 1,
+        ..fast_config()
+    };
+    let dest = S3Algo::with_config(dest_s3, config);
+    let n_progress = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n_progress2 = n_progress.clone();
+    let err = dest
+        .stream_copy_listed(
+            &src,
+            &listed_objects(&["bad", "a", "b"]),
+            "dest".into(),
+            |key| key.to_owned(),
+            move |_| {
+                n_progress2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async {}
+            },
+            |client| client.put_object(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.class(), ErrorClass::Permanent);
+    assert_eq!(src_requests.lock().unwrap().len(), 1);
+    assert_eq!(dest_requests.lock().unwrap().len(), 0);
+    assert_eq!(n_progress.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Concurrent: copies in flight when the error occurs are completed and reported
+    let (src_s3, src_requests) = fake_s3(get).await;
+    let (dest_s3, dest_requests) = fake_s3(put).await;
+    let src = S3Algo::with_config(src_s3, fast_config());
+    let dest = S3Algo::with_config(dest_s3, fast_config());
+    let progressed = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let progressed2 = progressed.clone();
+    dest.stream_copy_listed(
+        &src,
+        &listed_objects(&["a", "bad", "b"]),
+        "dest".into(),
+        |key| key.to_owned(),
+        move |copied| {
+            progressed2.lock().unwrap().push(copied.src_key);
+            async {}
+        },
+        |client| client.put_object(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(src_requests.lock().unwrap().len(), 3);
+    assert_eq!(dest_requests.lock().unwrap().len(), 2);
     let mut progressed = progressed.lock().unwrap().clone();
     progressed.sort();
     assert_eq!(progressed, vec!["a", "b"]);
@@ -1012,6 +1321,10 @@ fn test_error_classification() {
     );
     assert_eq!(
         classify(Some("AccessDenied"), Some(403)),
+        ErrorClass::Permanent
+    );
+    assert_eq!(
+        classify(Some("PreconditionFailed"), Some(412)),
         ErrorClass::Permanent
     );
 }
