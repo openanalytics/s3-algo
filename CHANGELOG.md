@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 - 2026-12-09
 
 ### Added
 - `ListObjects::copy_all`, `move_all` and `move_to_prefix`.
